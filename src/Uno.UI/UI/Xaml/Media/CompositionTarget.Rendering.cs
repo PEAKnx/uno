@@ -220,6 +220,19 @@ public partial class CompositionTarget
 
 	private long _recordSequence;
 
+	// Sequence of the frame drawn last by Draw; only touched from the presenting thread.
+	private long _lastDrawnSequence;
+
+	/// <summary>
+	/// Opt-in for hosts whose screen keeps showing the last presented buffer when a frame request draws nothing (e.g.
+	/// DRM page flips): a native frame request that would only draw the frame already presented again draws and
+	/// presents nothing. Saves a full repaint per request on hosts that answer a request at once, before the UI thread
+	/// recorded the new content. The host sets it before each <see cref="OnNativePlatformFrameRequested"/> call (off
+	/// while its overlay has to be drawn) and learns from <see cref="ISwapChain.AcquireRenderTarget"/> whether
+	/// anything was drawn.
+	/// </summary>
+	internal bool SkipRepaintOfPresentedFrame { get; set; }
+
 	// Set by Draw, raised once the swapchain presented; only touched from the presenting thread.
 	private (long Sequence, bool Unchanged, bool Partial)? _pendingPresent;
 
@@ -506,6 +519,15 @@ public partial class CompositionTarget
 				// the canvas to 0x0 which may crash on some targets
 				return lastRenderedFrame.nativeElementClipPath;
 			}
+			if (SkipRepaintOfPresentedFrame
+				&& lastRenderedFrame.frame.Sequence == _lastDrawnSequence
+				&& _lastCanvasSize == xamlRootBounds
+				&& _lastRasterizationScale == rasterizationScale)
+			{
+				// Already on screen: nothing to draw (opt-in, see SkipRepaintOfPresentedFrame)
+				ReturnFrame(lastRenderedFrame);
+				return lastRenderedFrame.nativeElementClipPath;
+			}
 			// The swapchain owns sizing/caching: acquire every frame at the DPI-scaled bounds; it returns the cached
 			// target while the size is unchanged and recreates it on resize.
 			var target = swapChain.AcquireRenderTarget(
@@ -588,6 +610,7 @@ public partial class CompositionTarget
 				present.Restore();
 			}
 
+			_lastDrawnSequence = lastRenderedFrame.frame.Sequence;
 			if (FramePresented is not null)
 			{
 				_pendingPresent = (lastRenderedFrame.frame.Sequence, presentedUnchanged, useDamage);
