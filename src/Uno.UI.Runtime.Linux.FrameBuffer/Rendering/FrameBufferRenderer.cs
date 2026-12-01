@@ -52,7 +52,8 @@ internal abstract class FrameBufferRenderer
 	/// <summary>Wires the per-window backend factory installed on the CompositionTarget each frame.</summary>
 	internal void SetRenderer(IDrawingFactory renderer) => _rendererFactory = renderer;
 
-	protected void Render()
+	/// <summary>Draws the current content; false if there was nothing new to draw (the presented frame is still current).</summary>
+	protected bool Render()
 	{
 		if (_host.RootElement?.Visual.CompositionTarget is not CompositionTarget ct)
 		{
@@ -100,8 +101,16 @@ internal abstract class FrameBufferRenderer
 
 		// Route the context's acquire to this renderer's orientation-aware target creation, reusing the current
 		// target while the physical size is unchanged (portrait swaps width/height for the physical framebuffer).
+		// Only the DRM renderer keeps the presented buffer on screen when nothing is flipped. The overlay has to land
+		// on a fresh frame, and the first GPU work needs a frame to learn its surface.
+		ct.SkipRepaintOfPresentedFrame = SkipsUnchangedFrames
+			&& !(_cursorVisible ?? _receivedMouseEvent)
+			&& BusyIndicator is not { IsShowing: true }
+			&& !FrameBufferGpu.NeedsFrame;
+		var acquired = false;
 		context.SetAcquire((width, height) =>
 		{
+			acquired = true;
 			if (displayState.IsPortrait)
 			{
 				(width, height) = (height, width);
@@ -110,7 +119,11 @@ internal abstract class FrameBufferRenderer
 		});
 
 		ct.OnNativePlatformFrameRequested(context, rootTransform, overlay);
+		return acquired;
 	}
+
+	/// <summary>The renderer presents nothing when <see cref="Render"/> returns false (the screen keeps its buffer).</summary>
+	protected virtual bool SkipsUnchangedFrames => false;
 
 	private void DrawCursor(IDrawingSession session)
 	{

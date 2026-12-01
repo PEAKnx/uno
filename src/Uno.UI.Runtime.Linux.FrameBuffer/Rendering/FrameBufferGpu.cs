@@ -48,6 +48,9 @@ public static class FrameBufferGpu
 		return true;
 	}
 
+	/// <summary>Work is waiting for the first frame, which provides the surface.</summary>
+	internal static bool NeedsFrame => s_surface is null && !s_pending.IsEmpty;
+
 	/// <summary>True once an app used the interop: the renderer then hands each frame's session to <see cref="OnFrame"/>.</summary>
 	internal static bool IsUsed => s_used;
 

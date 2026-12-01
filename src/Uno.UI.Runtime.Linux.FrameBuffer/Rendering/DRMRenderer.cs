@@ -360,7 +360,19 @@ namespace Uno.UI.Runtime
 		// presents a buffer drawn before the content it is answering existed, which leaves the screen a frame behind.
 		private unsafe void DrawAndFlip()
 		{
-			Render();
+			while (!Render())
+			{
+				// Nothing new: the presented frame stays on screen and no flip is in flight any more. A request made
+				// meanwhile (typically the UI thread's, after recording the new content) is drawn right away.
+				if (Interlocked.CompareExchange(ref _flipState, FlipIdle, FlipInFlight) == FlipInFlight)
+				{
+					return;
+				}
+				if (Interlocked.CompareExchange(ref _flipState, FlipInFlight, FlipInFlightWithPending) != FlipInFlightWithPending)
+				{
+					return;
+				}
+			}
 
 			using (MakeCurrent())
 			{
@@ -651,6 +663,9 @@ namespace Uno.UI.Runtime
 		}
 
 		protected override IRenderTarget? CurrentTarget => _target;
+
+		// A page flip keeps the presented buffer on screen: a request without new content needs no repaint
+		protected override bool SkipsUnchangedFrames => true;
 
 		// The EGL window surface's default framebuffer (FBO 0) is the compose target; the Skia backend builds and
 		// owns the GRContext-GLES over it via the neutral IGLRenderTarget seam.
