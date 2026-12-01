@@ -278,6 +278,10 @@ namespace Uno.UI.Runtime
 			_connectorId = connectorId;
 			_dpmsPropertyId = FindConnectorProperty(connectorId, "DPMS");
 			DRMDisplayPower.Renderer = this;
+			// No frame before the first window: rendering needs its CompositionTarget
+			BusyIndicator = DRMBusyIndicator.TryStart(
+				() => { if (_host.RootElement?.Visual.CompositionTarget is not null) { InvalidateRender(); } },
+				() => !_displayOff && !_disposed);
 
 			FrameBufferWindowWrapper.Instance.SetSize(new Size(modeInfo.Resolution.Width, modeInfo.Resolution.Height));
 
@@ -716,6 +720,7 @@ namespace Uno.UI.Runtime
 			{
 				DRMDisplayPower.Renderer = null;
 			}
+			BusyIndicator?.Dispose();
 			WakePageFlipThread();
 
 			if (_crtcRestored)

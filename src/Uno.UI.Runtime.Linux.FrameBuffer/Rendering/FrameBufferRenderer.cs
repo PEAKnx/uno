@@ -40,6 +40,9 @@ internal abstract class FrameBufferRenderer
 	/// <summary>The neutral render target the backend last composed into (recreated by <see cref="CreateTarget"/> on resize).</summary>
 	protected abstract IRenderTarget? CurrentTarget { get; }
 
+	/// <summary>Busy indicator drawn over the frame while it shows (DRM renderer, opt-in).</summary>
+	protected DRMBusyIndicator? BusyIndicator { get; set; }
+
 	private ISwapChain? _swapChain;
 	private IDrawingFactory? _rendererFactory;
 
@@ -72,6 +75,16 @@ internal abstract class FrameBufferRenderer
 
 		var rootTransform = BuildOrientationMatrix(degrees, transX, transY);
 		Action<IDrawingSession>? overlay = (_cursorVisible ?? _receivedMouseEvent) ? DrawCursor : null;
+		if (BusyIndicator is { IsShowing: true } busy)
+		{
+			var cursor = overlay;
+			var windowSize = FrameBufferWindowWrapper.Instance.Bounds.Size;
+			overlay = session =>
+			{
+				busy.Draw(session, windowSize);
+				cursor?.Invoke(session);
+			};
+		}
 
 		var context = (FrameBufferGraphicsContext)_swapChain!;
 		context.ComposesCursorOverlay = overlay is not null;
