@@ -89,9 +89,30 @@ namespace Microsoft.UI.Composition
 
 			if (Surface is IPaintableSurface paintableSurface)
 			{
+				if (opacity <= 0)
+				{
+					return true;
+				}
 				session.Save();
 				session.ClipRect(bounds);
+				// A paintable surface draws vector content (e.g. SVG) straight into the session: apply the brush
+				// opacity through a layer, as the image path does through its paint
+				var opacityFilter = opacity < 1 ? session.Factory.CreateColorMatrixColorFilter(
+				[
+					1, 0, 0, 0, 0,
+					0, 1, 0, 0, 0,
+					0, 0, 1, 0, 0,
+					0, 0, 0, opacity, 0,
+				]) : null;
+				if (opacityFilter is not null)
+				{
+					session.SaveLayer(opacityFilter);
+				}
 				paintableSurface.Paint(session, opacity, bounds);
+				if (opacityFilter is not null)
+				{
+					session.Restore();
+				}
 				session.Restore();
 				return true;
 			}
