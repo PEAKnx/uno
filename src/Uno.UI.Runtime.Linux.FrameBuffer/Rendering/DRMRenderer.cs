@@ -61,6 +61,11 @@ namespace Uno.UI.Runtime
 		private uint _savedConnectorId;
 		private volatile bool _disposed;
 		private bool _crtcRestored;
+		// Display power (DPMS) through DRMDisplayPower: no frames are drawn while off, one is drawn on wake
+		private readonly object _dpmsLock = new();
+		private uint _connectorId;
+		private uint _dpmsPropertyId;
+		private volatile bool _displayOff;
 
 		public readonly record struct DRMInitOptions(string? CardPath, FramebufferHostBuilder.DRMConnectorChooserDelegate? DRMConnectorChooser, FramebufferHostBuilder.DRMFourCCColorFormat GBMSurfaceColorFormat);
 
@@ -270,6 +275,9 @@ namespace Uno.UI.Runtime
 			}
 
 			_currentBo = bo;
+			_connectorId = connectorId;
+			_dpmsPropertyId = FindConnectorProperty(connectorId, "DPMS");
+			DRMDisplayPower.Renderer = this;
 
 			FrameBufferWindowWrapper.Instance.SetSize(new Size(modeInfo.Resolution.Width, modeInfo.Resolution.Height));
 
@@ -475,6 +483,15 @@ namespace Uno.UI.Runtime
 							}
 							break;
 						case FlipInFlightWithPending:
+							if (_displayOff)
+							{
+								// Drawn on wake (SetDisplayOn)
+								if (Interlocked.CompareExchange(ref _flipState, FlipIdle, FlipInFlightWithPending) == FlipInFlightWithPending)
+								{
+									return;
+								}
+								break;
+							}
 							if (Interlocked.CompareExchange(ref _flipState, FlipInFlight, FlipInFlightWithPending) == FlipInFlightWithPending)
 							{
 								DrawAndFlip();
@@ -496,7 +513,17 @@ namespace Uno.UI.Runtime
 		// Starts a frame for a request made while idle. A failed CAS means the request was already served.
 		private void OnRequested()
 		{
-			if (_disposed || Interlocked.CompareExchange(ref _flipState, FlipInFlight, FlipRequested) != FlipRequested)
+			if (_disposed)
+			{
+				return;
+			}
+			if (_displayOff)
+			{
+				// Drawn on wake (SetDisplayOn)
+				Interlocked.CompareExchange(ref _flipState, FlipIdle, FlipRequested);
+				return;
+			}
+			if (Interlocked.CompareExchange(ref _flipState, FlipInFlight, FlipRequested) != FlipRequested)
 			{
 				return;
 			}
@@ -519,6 +546,72 @@ namespace Uno.UI.Runtime
 			if (Interlocked.Exchange(ref _flipState, FlipIdle) == FlipInFlightWithPending)
 			{
 				NativeDispatcher.Main.Enqueue(InvalidateRender, NativeDispatcherPriority.Normal);
+			}
+		}
+
+		/// <summary>Switches the display off (DPMS) or on; drawing pauses while off, the current content is drawn on wake.</summary>
+		internal bool SetDisplayOn(bool on)
+		{
+			lock (_dpmsLock)
+			{
+				if (_disposed || _dpmsPropertyId == 0)
+				{
+					this.LogError()?.Error($"Display power not available (disposed: {_disposed}, DPMS property: {_dpmsPropertyId}).");
+					return false;
+				}
+
+				if (!on)
+				{
+					_displayOff = true;
+					// A page flip on an inactive CRTC fails; let the one in flight land first
+					var wait = Stopwatch.StartNew();
+					while (Volatile.Read(ref _flipState) is FlipInFlight or FlipInFlightWithPending && wait.ElapsedMilliseconds < 1000)
+					{
+						Thread.Sleep(2);
+					}
+				}
+
+				var res = DRMDisplayPowerNative.drmModeConnectorSetProperty(_card, _connectorId, _dpmsPropertyId, on ? DRMDisplayPowerNative.DpmsOn : DRMDisplayPowerNative.DpmsOff);
+				if (res != 0)
+				{
+					this.LogError()?.Error($"Setting DPMS {(on ? "on" : "off")} failed ({res}).");
+				}
+				else
+				{
+					this.LogInfo()?.Info($"Display switched {(on ? "on" : "off")}.");
+				}
+
+				if (on || res != 0)
+				{
+					_displayOff = false;
+					// Frames skipped while off are not on screen
+					InvalidateRender();
+				}
+				return res == 0;
+			}
+		}
+
+		private unsafe uint FindConnectorProperty(uint connectorId, string name)
+		{
+			var connector = LibDrm.drmModeGetConnectorCurrent(_card, connectorId);
+			if (connector == null)
+			{
+				return 0;
+			}
+			try
+			{
+				for (var i = 0; i < connector->count_props; i++)
+				{
+					if (DRMDisplayPowerNative.GetPropertyName(_card, connector->props[i]) == name)
+					{
+						return connector->props[i];
+					}
+				}
+				return 0;
+			}
+			finally
+			{
+				LibDrm.drmModeFreeConnector(connector);
 			}
 		}
 
@@ -619,6 +712,10 @@ namespace Uno.UI.Runtime
 				return;
 			}
 			_disposed = true;
+			if (DRMDisplayPower.Renderer == this)
+			{
+				DRMDisplayPower.Renderer = null;
+			}
 			WakePageFlipThread();
 
 			if (_crtcRestored)
