@@ -75,6 +75,15 @@ internal abstract class FrameBufferRenderer
 
 		var rootTransform = BuildOrientationMatrix(degrees, transX, transY);
 		Action<IDrawingSession>? overlay = (_cursorVisible ?? _receivedMouseEvent) ? DrawCursor : null;
+		if (FrameBufferGpu.IsUsed)
+		{
+			var next = overlay;
+			overlay = session =>
+			{
+				FrameBufferGpu.OnFrame(session);
+				next?.Invoke(session);
+			};
+		}
 		if (BusyIndicator is { IsShowing: true } busy)
 		{
 			var cursor = overlay;

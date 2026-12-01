@@ -66,6 +66,8 @@ namespace Uno.UI.Runtime
 		private uint _connectorId;
 		private uint _dpmsPropertyId;
 		private volatile bool _displayOff;
+		// FrameBufferGpu work waiting for the page-flip thread (no frame needed)
+		private int _gpuWorkRequested;
 
 		public readonly record struct DRMInitOptions(string? CardPath, FramebufferHostBuilder.DRMConnectorChooserDelegate? DRMConnectorChooser, FramebufferHostBuilder.DRMFourCCColorFormat GBMSurfaceColorFormat);
 
@@ -278,6 +280,7 @@ namespace Uno.UI.Runtime
 			_connectorId = connectorId;
 			_dpmsPropertyId = FindConnectorProperty(connectorId, "DPMS");
 			DRMDisplayPower.Renderer = this;
+			FrameBufferGpu.Attach(this);
 			// No frame before the first window: rendering needs its CompositionTarget
 			BusyIndicator = DRMBusyIndicator.TryStart(
 				() => { if (_host.RootElement?.Visual.CompositionTarget is not null) { InvalidateRender(); } },
@@ -451,6 +454,10 @@ namespace Uno.UI.Runtime
 				{
 					ulong count;
 					Libc.read(_wakeFd, &count, 8);
+					if (Interlocked.Exchange(ref _gpuWorkRequested, 0) != 0)
+					{
+						RunGpuWork();
+					}
 					OnRequested();
 				}
 			}
@@ -550,6 +557,30 @@ namespace Uno.UI.Runtime
 			if (Interlocked.Exchange(ref _flipState, FlipIdle) == FlipInFlightWithPending)
 			{
 				NativeDispatcher.Main.Enqueue(InvalidateRender, NativeDispatcherPriority.Normal);
+			}
+		}
+
+		/// <summary>Any thread: runs pending <see cref="FrameBufferGpu"/> work on the page-flip thread without a frame.</summary>
+		internal void RequestGpuWork()
+		{
+			if (!_disposed && Interlocked.Exchange(ref _gpuWorkRequested, 1) == 0)
+			{
+				WakePageFlipThread();
+			}
+		}
+
+		private void RunGpuWork()
+		{
+			try
+			{
+				using (MakeCurrent())
+				{
+					FrameBufferGpu.RunPending();
+				}
+			}
+			catch (Exception e)
+			{
+				this.LogError()?.Error($"GPU work on the page-flip thread failed: {e}");
 			}
 		}
 
@@ -721,6 +752,7 @@ namespace Uno.UI.Runtime
 				DRMDisplayPower.Renderer = null;
 			}
 			BusyIndicator?.Dispose();
+			FrameBufferGpu.Detach(this);
 			WakePageFlipThread();
 
 			if (_crtcRestored)
