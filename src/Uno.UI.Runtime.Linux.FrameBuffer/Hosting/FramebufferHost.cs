@@ -198,6 +198,8 @@ namespace Uno.UI.Runtime.Linux.FrameBuffer
 			ApiExtensibility.Register(typeof(Windows.UI.ViewManagement.IApplicationViewExtension), o => new ApplicationViewExtension(o));
 			ApiExtensibility.Register(typeof(Windows.Graphics.Display.IDisplayInformationExtension), o => new DisplayInformationExtension(o, DisplayScale));
 			ApiExtensibility.Register(typeof(Uno.ApplicationModel.DataTransfer.IClipboardExtension), o => new LocalClipboardExtension());
+			// WPE WebKit backend for WebView2 (opt-in by the app, see FrameBufferWebView)
+			FrameBufferWebView.Register();
 
 			void Dispatch(System.Action d, NativeDispatcherPriority p)
 				=> _eventLoop.Schedule(d);
