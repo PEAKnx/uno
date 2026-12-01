@@ -35,6 +35,12 @@ namespace Uno.UI.Runtime
 		private DRMGLRenderTarget? _target;
 		private readonly IntPtr _gbmTargetSurface;
 		private readonly int _card;
+		// Render node mode (UNO_FRAMEBUFFER_RENDER_NODE): GBM/EGL render on this GPU render node and the display card
+		// (_card) imports the buffers for scanout, for SoCs whose display controller has no GPU (Raspberry Pi 5/CM5:
+		// V3D renderD128, DSI/HDMI on another card). -1: the display card renders as well.
+		private readonly int _renderFd = -1;
+		// GEM handles imported into the display card, by framebuffer id
+		private readonly System.Collections.Concurrent.ConcurrentDictionary<uint, uint> _importedHandles = new();
 		private IntPtr _currentBo;
 		private readonly uint _crtc;
 		private readonly uint _encoder;
@@ -176,12 +182,25 @@ namespace Uno.UI.Runtime
 
 			var modeInfo = connector.Modes.FirstOrDefault(m => m.IsPreferred, connector.Modes[0]);
 
-			var device = LibDrm.gbm_create_device(_card);
+			var renderNode = Environment.GetEnvironmentVariable("UNO_FRAMEBUFFER_RENDER_NODE");
+			if (!string.IsNullOrEmpty(renderNode))
+			{
+				_renderFd = Libc.open(renderNode, Libc.O_RDWR, 0);
+				if (_renderFd == -1)
+				{
+					throw new InvalidOperationException($"Couldn't open the render node {renderNode} ({Marshal.GetLastWin32Error()})");
+				}
+				this.LogInfo()?.Info($"Rendering on {renderNode}, scanout on the display card");
+			}
+			var device = LibDrm.gbm_create_device(_renderFd != -1 ? _renderFd : _card);
 			if (device == IntPtr.Zero)
 			{
 				throw new InvalidOperationException($"{nameof(LibDrm.gbm_create_device)} failed");
 			}
-			_gbmTargetSurface = LibDrm.gbm_surface_create(device, modeInfo.Resolution.Width, modeInfo.Resolution.Height, drmInitOptions.GBMSurfaceColorFormat.ToInt(), LibDrm.GbmBoFlags.GBM_BO_USE_SCANOUT | LibDrm.GbmBoFlags.GBM_BO_USE_RENDERING);
+			_gbmTargetSurface = LibDrm.gbm_surface_create(device, modeInfo.Resolution.Width, modeInfo.Resolution.Height, drmInitOptions.GBMSurfaceColorFormat.ToInt(), _renderFd != -1
+				// Not allocated for scanout: the display card imports the buffer, which must be linear for it
+				? LibDrm.GbmBoFlags.GBM_BO_USE_RENDERING | LibDrm.GbmBoFlags.GBM_BO_USE_LINEAR
+				: LibDrm.GbmBoFlags.GBM_BO_USE_SCANOUT | LibDrm.GbmBoFlags.GBM_BO_USE_RENDERING);
 			_colorFormat = ToColorFormat(drmInitOptions.GBMSurfaceColorFormat);
 			if (_gbmTargetSurface == IntPtr.Zero)
 			{
@@ -537,8 +556,27 @@ namespace Uno.UI.Runtime
 			var w = LibDrm.gbm_bo_get_width(bo);
 			var h = LibDrm.gbm_bo_get_height(bo);
 			var stride = LibDrm.gbm_bo_get_stride(bo);
-			var handle = LibDrm.gbm_bo_get_handle(bo).u32;
 			var format = LibDrm.gbm_bo_get_format(bo);
+			uint handle;
+			if (_renderFd != -1)
+			{
+				// Buffer of the render device: import it into the display card through a dma-buf
+				var prime = LibDrm.gbm_bo_get_fd(bo);
+				if (prime < 0)
+				{
+					throw new InvalidOperationException($"{nameof(LibDrm.gbm_bo_get_fd)} failed");
+				}
+				var imported = LibDrm.drmPrimeFDToHandle(_card, prime, out handle);
+				Libc.close(prime);
+				if (imported != 0)
+				{
+					throw new InvalidOperationException($"{nameof(LibDrm.drmPrimeFDToHandle)} failed ({imported}, errno {Marshal.GetLastWin32Error()})");
+				}
+			}
+			else
+			{
+				handle = LibDrm.gbm_bo_get_handle(bo).u32;
+			}
 
 			// prepare for the new ioctl call
 			var handles = new uint[] { handle, 0, 0, 0 };
@@ -549,7 +587,15 @@ namespace Uno.UI.Runtime
 				offsets, out var fbHandle, 0);
 			if (ret != 0)
 			{
+				if (_renderFd != -1)
+				{
+					LibDrm.drmCloseBufferHandle(_card, handle);
+				}
 				throw new InvalidOperationException($"{nameof(LibDrm.drmModeAddFB2)} failed {ret}");
+			}
+			if (_renderFd != -1)
+			{
+				_importedHandles[fbHandle] = handle;
 			}
 
 			LibDrm.gbm_bo_set_user_data(bo, new IntPtr((int)fbHandle), OnBoFree);
@@ -557,7 +603,14 @@ namespace Uno.UI.Runtime
 			return fbHandle;
 		}
 
-		private void OnBoFree(IntPtr bo, IntPtr fbHandle) => LibDrm.drmModeRmFB(_card, fbHandle.ToInt32());
+		private void OnBoFree(IntPtr bo, IntPtr fbHandle)
+		{
+			LibDrm.drmModeRmFB(_card, fbHandle.ToInt32());
+			if (_importedHandles.TryRemove((uint)fbHandle.ToInt32(), out var handle))
+			{
+				LibDrm.drmCloseBufferHandle(_card, handle);
+			}
+		}
 
 		public override unsafe void Dispose()
 		{

@@ -199,6 +199,17 @@ namespace Uno.UI.Runtime
 		[DllImport(libdrm, SetLastError = true)]
 		public static extern void drmModeRmFB(int fd, int id);
 
+		/// <summary>Exports the buffer as a dma-buf file descriptor (to be closed by the caller), -1 on failure.</summary>
+		[DllImport(libgbm, SetLastError = true)]
+		public static extern int gbm_bo_get_fd(IntPtr bo);
+
+		/// <summary>Imports a dma-buf as a GEM handle of the device <paramref name="fd"/>.</summary>
+		[DllImport(libdrm, SetLastError = true)]
+		public static extern int drmPrimeFDToHandle(int fd, int primeFd, out uint handle);
+
+		[DllImport(libdrm, SetLastError = true)]
+		public static extern int drmCloseBufferHandle(int fd, uint handle);
+
 		[Flags]
 		public enum DrmModePageFlip
 		{
