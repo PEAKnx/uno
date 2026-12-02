@@ -44,6 +44,8 @@ internal abstract class FrameBufferRenderer
 	protected DRMBusyIndicator? BusyIndicator { get; set; }
 
 	private ISwapChain? _swapChain;
+	// Render thread: the last drawn frame had a host overlay
+	private bool _overlayInPresentedFrame;
 	private IDrawingFactory? _rendererFactory;
 
 	/// <summary>Wires the negotiated context this renderer drives (its <c>AcquireRenderTarget</c> is routed here).</summary>
@@ -76,8 +78,15 @@ internal abstract class FrameBufferRenderer
 
 		var rootTransform = BuildOrientationMatrix(degrees, transX, transY);
 		Action<IDrawingSession>? overlay = (_cursorVisible ?? _receivedMouseEvent) ? DrawCursor : null;
-		if (FrameBufferGpu.IsUsed)
+		if (FrameBufferGpu.HasSurface)
 		{
+			// The GPU work does not draw: run it before the frame, which then needs no overlay (an overlay rules out a
+			// partial repaint)
+			FrameBufferGpu.RunPending();
+		}
+		else if (FrameBufferGpu.IsUsed)
+		{
+			// The surface comes from a frame's session: hand this one over
 			var next = overlay;
 			overlay = session =>
 			{
@@ -97,7 +106,9 @@ internal abstract class FrameBufferRenderer
 		}
 
 		var context = (FrameBufferGraphicsContext)_swapChain!;
-		context.ComposesCursorOverlay = overlay is not null;
+		// The target keeps what an overlay drew: the frame after the last overlay frame repaints whole as well, or the
+		// overlay (busy indicator, cursor) stays behind wherever nothing else changes
+		context.ComposesCursorOverlay = overlay is not null || _overlayInPresentedFrame;
 
 		// Route the context's acquire to this renderer's orientation-aware target creation, reusing the current
 		// target while the physical size is unchanged (portrait swaps width/height for the physical framebuffer).
@@ -115,12 +126,23 @@ internal abstract class FrameBufferRenderer
 			{
 				(width, height) = (height, width);
 			}
-			return CurrentTarget is { } t && t.Width == width && t.Height == height ? t : CreateTarget(width, height);
+			return AcquireTarget(width, height);
 		});
 
 		ct.OnNativePlatformFrameRequested(context, rootTransform, overlay);
+		if (acquired)
+		{
+			_overlayInPresentedFrame = overlay is not null;
+		}
 		return acquired;
 	}
+
+	/// <summary>The negotiated context this renderer drives.</summary>
+	protected ISwapChain? SwapChain => _swapChain;
+
+	/// <summary>The target for this frame (physical size); the current one while the size is unchanged.</summary>
+	protected virtual IRenderTarget AcquireTarget(int width, int height)
+		=> CurrentTarget is { } t && t.Width == width && t.Height == height ? t : CreateTarget(width, height);
 
 	/// <summary>The renderer presents nothing when <see cref="Render"/> returns false (the screen keeps its buffer).</summary>
 	protected virtual bool SkipsUnchangedFrames => false;

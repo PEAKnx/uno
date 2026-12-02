@@ -33,6 +33,14 @@ namespace Uno.UI.Runtime
 		private readonly GraphicsColorFormat _colorFormat;
 
 		private DRMGLRenderTarget? _target;
+		// Composes every frame into a retained framebuffer that is copied into the GBM buffer at present, so the
+		// previous frame survives and the compositor may repaint only the damaged regions (partial repaint).
+		// UNO_FRAMEBUFFER_RETAINED=0 composes straight into the GBM buffer and repaints every frame whole.
+		private readonly GLRetainedFramebuffer? _retained =
+			Environment.GetEnvironmentVariable("UNO_FRAMEBUFFER_RETAINED") == "0" ? null : new(EglHelper.EglGetProcAddress);
+		private GlDisableDel? _glDisable;
+		private delegate void GlDisableDel(uint capability);
+		private const uint GL_SCISSOR_TEST = 0x0C11;
 		private readonly IntPtr _gbmTargetSurface;
 		private readonly int _card;
 		// Render node mode (UNO_FRAMEBUFFER_RENDER_NODE): GBM/EGL render on this GPU render node and the display card
@@ -376,6 +384,13 @@ namespace Uno.UI.Runtime
 
 			using (MakeCurrent())
 			{
+				if (_target?.FramebufferId is { } id && id != DefaultFramebuffer)
+				{
+					// The blit is clipped by the scissor test, which the backend leaves enabled around the damage it
+					// last painted
+					_glDisable?.Invoke(GL_SCISSOR_TEST);
+					_retained!.BlitToDefault();
+				}
 				if (!EglHelper.EglSwapBuffers(_eglDisplay, _eglSurface))
 				{
 					if (this.Log().IsEnabled(LogLevel.Error))
@@ -670,16 +685,39 @@ namespace Uno.UI.Runtime
 		// The EGL window surface's default framebuffer (FBO 0) is the compose target; the Skia backend builds and
 		// owns the GRContext-GLES over it via the neutral IGLRenderTarget seam.
 		protected override IRenderTarget CreateTarget(int width, int height)
-			=> _target = new DRMGLRenderTarget(width, height, _samples, _stencil, _colorFormat);
+			=> _target = new DRMGLRenderTarget(width, height, _samples, _stencil, _colorFormat, DefaultFramebuffer);
+
+		// Render thread, context current
+		protected override IRenderTarget AcquireTarget(int width, int height)
+		{
+			var context = (FrameBufferGraphicsContext)SwapChain!;
+			var preserved = false;
+			var retained = _retained is not null && _retained.TryResize(width, height, out preserved);
+			context.RetainedContents = retained && preserved;
+			var id = retained ? _retained!.FramebufferId : DefaultFramebuffer;
+			if (_target is { } t && t.Width == width && t.Height == height && t.FramebufferId == id)
+			{
+				return t;
+			}
+			if (retained && _glDisable is null)
+			{
+				var p = EglHelper.EglGetProcAddress("glDisable");
+				_glDisable = p != IntPtr.Zero ? Marshal.GetDelegateForFunctionPointer<GlDisableDel>(p) : null;
+			}
+			// A new target gets a new native surface from the backend
+			FrameBufferGpu.ResetSurface();
+			// Single-sampled into the retained framebuffer: it is blitted 1:1, which needs no multisample resolve
+			return _target = new DRMGLRenderTarget(width, height, retained ? 0 : _samples, retained ? _retained!.StencilBits : _stencil, _colorFormat, id);
+		}
 
 		// The GBM surface format is the app's choice, so the neutral format has to follow it: a FourCC beginning
 		// with 'X' (XR24, XB24) has a padding byte where the others have alpha, and only then is an opaque wrap right.
 		private static GraphicsColorFormat ToColorFormat(FramebufferHostBuilder.DRMFourCCColorFormat format)
 			=> format.C1 == 'X' ? GraphicsColorFormat.Rgb888x : GraphicsColorFormat.Rgba8888;
 
-		private sealed class DRMGLRenderTarget(int width, int height, int samples, int stencil, GraphicsColorFormat colorFormat) : IGLRenderTarget
+		private sealed class DRMGLRenderTarget(int width, int height, int samples, int stencil, GraphicsColorFormat colorFormat, uint framebufferId) : IGLRenderTarget
 		{
-			public uint FramebufferId => DefaultFramebuffer;
+			public uint FramebufferId => framebufferId;
 			public int Width => width;
 			public int Height => height;
 			public int SampleCount => samples;
@@ -769,6 +807,14 @@ namespace Uno.UI.Runtime
 			BusyIndicator?.Dispose();
 			FrameBufferGpu.Detach(this);
 			WakePageFlipThread();
+			if (_retained is not null)
+			{
+				// Its GL objects belong to this context, so they have to go while it is current
+				using (MakeCurrent())
+				{
+					_retained.Dispose();
+				}
+			}
 
 			if (_crtcRestored)
 			{

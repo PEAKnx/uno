@@ -48,6 +48,12 @@ public static class FrameBufferGpu
 		return true;
 	}
 
+	/// <summary>The surface is known: work runs without a frame.</summary>
+	internal static bool HasSurface => s_surface is not null;
+
+	/// <summary>Render thread: the target changed, so the next frame provides the surface again.</summary>
+	internal static void ResetSurface() => s_surface = null;
+
 	/// <summary>Work is waiting for the first frame, which provides the surface.</summary>
 	internal static bool NeedsFrame => s_surface is null && !s_pending.IsEmpty;
 
