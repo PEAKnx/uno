@@ -54,20 +54,42 @@ internal sealed class SkiaPresentSession : SkiaDrawingSession, IPresentSession
 			return;
 		}
 
+		// Whole device pixels without antialiasing: the pixels outside keep the previous frame anyway, and a GPU backend
+		// clips one such rectangle with the scissor test and several with the stencil buffer. An antialiased clip
+		// needs a coverage mask, which Ganesh rasterizes on the CPU for every draw call.
 		if (damage.Length == 1)
 		{
-			Canvas.ClipRect(damage[0].ToSKRect(), SKClipOperation.Intersect, antialias: true);
+			Canvas.ClipRect(ToPixelRect(damage[0]), SKClipOperation.Intersect, antialias: false);
+			return;
+		}
+
+		if (Canvas.Context is not null)
+		{
+			// GPU: one bounding rectangle (scissor) costs less than a stencil clip applied to every draw call
+			var bounds = ToPixelRect(damage[0]);
+			foreach (var region in damage[1..])
+			{
+				bounds.Union(ToPixelRect(region));
+			}
+			Canvas.ClipRect(bounds, SKClipOperation.Intersect, antialias: false);
 			return;
 		}
 
 		using var builder = new SKPathBuilder();
 		foreach (var region in damage)
 		{
-			builder.AddRect(region.ToSKRect());
+			builder.AddRect(ToPixelRect(region));
 		}
 
 		using var regions = builder.Detach();
-		Canvas.ClipPath(regions, SKClipOperation.Intersect, antialias: true);
+		Canvas.ClipPath(regions, SKClipOperation.Intersect, antialias: false);
+	}
+
+	// The device pixels the region touches
+	private static SKRect ToPixelRect(global::Windows.Foundation.Rect region)
+	{
+		var r = region.ToSKRect();
+		return new SKRect(global::System.MathF.Floor(r.Left), global::System.MathF.Floor(r.Top), global::System.MathF.Ceiling(r.Right), global::System.MathF.Ceiling(r.Bottom));
 	}
 
 	// Restore any state the composition (frame replay + overlay) left behind, flush the composition surface, then
