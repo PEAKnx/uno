@@ -533,13 +533,14 @@ public partial class CompositionTarget
 			// The frame counter and a host overlay (e.g. the framebuffer cursor) draw wherever they like, which no
 			// damage region accounts for; both are diagnostics or rare, so they simply repaint the frame whole.
 			var drawsOutsideDamage = FrameRenderHelper.FpsHelper.IsEnabled || overlay is not null;
-			// A host orientation transform would move the regions somewhere the session has not been told about,
-			// and it is applied after the present opens, so damage is skipped while one is set.
-			var useDamage = damageEligible && !overlayEnabled && !_forceFullRepaint && !drawsOutsideDamage && rootTransform is null;
+			// A host orientation transform moves the regions: one that keeps rectangles axis-aligned (a rotation by a
+			// multiple of 90 degrees plus a translation) maps them along; any other transform repaints the frame whole.
+			var useDamage = damageEligible && !overlayEnabled && !_forceFullRepaint && !drawsOutsideDamage
+				&& (rootTransform is null || IsAxisAligned(rootTransform.Value));
 
 			using var fpsHelperDisposable = _fpsHelper.BeginFrame();
 			var presentedUnchanged = false;
-			using (var present = BeginPresent(renderer, target, useDamage ? ToDevicePixels(lastRenderedFrame.damage!, rasterizationScale) : default))
+			using (var present = BeginPresent(renderer, target, useDamage ? ToDevicePixels(lastRenderedFrame.damage!, rasterizationScale, rootTransform) : default))
 			{
 				// Detach returns null both for "nothing was damaged" and for "no damage information", but a frame
 				// is only ever recorded with tracking on, so on an unresized frame null means nothing changed. The
@@ -663,9 +664,9 @@ public partial class CompositionTarget
 
 	// The damage is tracked in logical coordinates, but reaches the present before it has a transform, so it is
 	// handed over in device pixels. The recorded rects are left alone -- the debug overlay still draws them scaled.
-	private static Rect[] ToDevicePixels(Rect[] regions, float scale)
+	private static Rect[] ToDevicePixels(Rect[] regions, float scale, Matrix4x4? rootTransform)
 	{
-		if (scale == 1f)
+		if (scale == 1f && rootTransform is null)
 		{
 			return regions;
 		}
@@ -674,11 +675,28 @@ public partial class CompositionTarget
 		for (var i = 0; i < regions.Length; i++)
 		{
 			var r = regions[i];
-			scaled[i] = new Rect(r.X * scale, r.Y * scale, r.Width * scale, r.Height * scale);
+			var s = new Rect(r.X * scale, r.Y * scale, r.Width * scale, r.Height * scale);
+			if (rootTransform is { } rt)
+			{
+				// Axis-aligned (see IsAxisAligned): the transformed corners span the transformed rectangle exactly
+				var a = Vector2.Transform(new Vector2((float)s.Left, (float)s.Top), rt);
+				var b = Vector2.Transform(new Vector2((float)s.Right, (float)s.Bottom), rt);
+				s = new Rect(Math.Min(a.X, b.X), Math.Min(a.Y, b.Y), Math.Abs(b.X - a.X), Math.Abs(b.Y - a.Y));
+			}
+			scaled[i] = s;
 		}
 
 		return scaled;
 	}
+
+	// A 2D transform that maps axis-aligned rectangles onto axis-aligned rectangles: a rotation by a multiple of 90
+	// degrees (or an axis scale/flip) plus a translation, nothing in z.
+	private static bool IsAxisAligned(Matrix4x4 m)
+		=> m.M13 == 0 && m.M23 == 0 && m.M31 == 0 && m.M32 == 0 && m.M34 == 0 && m.M14 == 0 && m.M24 == 0
+			&& m.M33 == 1 && m.M44 == 1
+			&& ((IsZero(m.M12) && IsZero(m.M21)) || (IsZero(m.M11) && IsZero(m.M22)));
+
+	private static bool IsZero(float value) => Math.Abs(value) < 1e-6f;
 
 	// Debug viz (FeatureConfiguration.Rendering.DamageRegionOverlay): paints the damage region as a translucent
 	// red fill + outline over the fully-repainted frame.
