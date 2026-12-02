@@ -53,6 +53,10 @@ internal sealed class SkiaDrawingFactory :
 
 	public SkiaDrawingFactory(IGLDeviceContext? glDevice = null, IMetalDeviceContext? metalDevice = null, IVulkanDeviceContext? vulkanDevice = null)
 	{
+		// Skia strokes natively (StrokePath with a stroke paint, every join honoured). A stroke widened by the caller
+		// to a fill is a self-overlapping outline, which a GPU canvas without MSAA rasterizes on the CPU for every draw;
+		// a stroked circle or round rect is drawn analytically. UNO_SKIA_NATIVE_STROKE=0 widens strokes as before.
+		DrawingCapabilities.NativeStroking = System.Environment.GetEnvironmentVariable("UNO_SKIA_NATIVE_STROKE") != "0";
 		_glDevice = glDevice;
 		_metalDevice = metalDevice;
 		_vulkanDevice = vulkanDevice;
