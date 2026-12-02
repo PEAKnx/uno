@@ -19,7 +19,8 @@ internal sealed class SkiaCommandRecorder : SkiaDrawingSession, ICommandRecorder
 
 	public IRenderRecord Finish()
 	{
-		if (RenderRecordingOptions.CaptureFrameData)
+		// The layer cache rasterizes the picture, which needs the managed object
+		if (RenderRecordingOptions.CaptureFrameData || RenderLayerCache.IsEnabled)
 		{
 			var managed = _recorder.EndRecording();
 			ReturnRecorder(_recorder);

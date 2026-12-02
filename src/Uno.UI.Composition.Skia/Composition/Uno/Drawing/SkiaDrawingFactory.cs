@@ -231,6 +231,7 @@ internal sealed class SkiaDrawingFactory :
 		// framebuffer is bound and draws into the default one instead — the window then freezes on the last frame
 		// the blit legitimately copied.
 		_glContext.ResetContext();
+		SkiaRenderRecord.UploadPendingLayers(_glContext);
 
 		// Straight into whatever framebuffer the host handed over; retention (so the damage region survives the
 		// host's present) is the host's business, not the backend's.

@@ -68,6 +68,8 @@ public partial class Visual : global::Microsoft.UI.Composition.CompositionObject
 	/// <summary>The subtree recording the non-analytic drop-shadow fallback replays, if this visual took that path.</summary>
 	internal IRenderRecord? ShadowFallbackContentForTesting => _shadowFallbackContent;
 	private IRenderRecord? _childrenContent;
+	// Layer cache (RenderLayerCache): the area _childrenContent covers, in this visual's local units
+	private Rect _childrenContentLayerBounds;
 	// Placement bookkeeping for _childrenContent: the recording is local-space and survives ancestor moves,
 	// but a replay under a changed matrix must still damage the screen area the subtree left and now covers
 	// (the children aren't visited on the replay path, so they can't contribute their per-visual move damage).
@@ -156,6 +158,11 @@ public partial class Visual : global::Microsoft.UI.Composition.CompositionObject
 		_enablePictureCollapsingOptimization = EnablePictureCollapsingOptimization;
 		_pictureCollapsingOptimizationFrameThreshold = PictureCollapsingOptimizationFrameThreshold;
 		_pictureCollapsingOptimizationVisualCountThreshold = PictureCollapsingOptimizationVisualCountThreshold;
+		if (RenderLayerCache.IsEnabled)
+		{
+			_pictureCollapsingOptimizationFrameThreshold = RenderLayerCache.CollapseFrameThreshold ?? _pictureCollapsingOptimizationFrameThreshold;
+			_pictureCollapsingOptimizationVisualCountThreshold = RenderLayerCache.CollapseVisualCountThreshold ?? _pictureCollapsingOptimizationVisualCountThreshold;
+		}
 	}
 
 	/// <summary>
@@ -751,12 +758,13 @@ public partial class Visual : global::Microsoft.UI.Composition.CompositionObject
 					visual._childrenContentMatrix = visual.TotalMatrix;
 				}
 
-				childrenContent.Replay(session.Session);
+				ReplayChildrenContent(visual, childrenContent, session.Session);
 			}
 			else if (!visual._enablePictureCollapsingOptimization
 					 || visual._framesSinceSubtreeNotChanged < visual._pictureCollapsingOptimizationFrameThreshold
 					 || !applyChildOptimization
-					 || visual.GetSubTreeVisualCount() < visual._pictureCollapsingOptimizationVisualCountThreshold)
+					 || visual.GetSubTreeVisualCount() < visual._pictureCollapsingOptimizationVisualCountThreshold
+					 || visual.TooLargeForLayerCache())
 			{
 				var childCullRect = visual.NarrowCullRect(cullRect);
 				foreach (var child in visual.GetChildrenInRenderOrder())
@@ -788,6 +796,7 @@ public partial class Visual : global::Microsoft.UI.Composition.CompositionObject
 				{
 					visual._childrenContent?.Dispose();
 					visual._childrenContent = content;
+					visual._childrenContentLayerBounds = RenderLayerCache.IsEnabled ? visual.GetSubtreeLayoutBounds() : default;
 					// The record walk just let every child contribute damage at the current placement; seed the
 					// replay-move bookkeeping from it so the first moved replay damages this area as "previous".
 					visual._childrenContentMatrix = visual.TotalMatrix;
@@ -804,6 +813,90 @@ public partial class Visual : global::Microsoft.UI.Composition.CompositionObject
 				{
 					content.Dispose();
 				}
+			}
+		}
+	}
+
+	private static void ReplayChildrenContent(Visual visual, IRenderRecord content, IDrawingSession session)
+	{
+		// Only under translations (besides the frame's own scale and rotation): the image is drawn 1:1 in device pixels
+		if (RenderLayerCache.IsEnabled && content is ILayerCacheRecord layer && !IsRectEmpty(visual._childrenContentLayerBounds)
+			&& IsTranslationOnly(visual.TotalMatrix))
+		{
+			if (layer.TryReplayCached(session, visual._childrenContentLayerBounds, (float)(visual.CompositionTarget?.RasterizationScale ?? 1)))
+			{
+				RenderLayerCache.ImagesDrawn++;
+				return;
+			}
+			RenderLayerCache.Replays++;
+		}
+		content.Replay(session);
+	}
+
+	private static bool IsTranslationOnly(in Matrix4x4 m)
+		=> m.M11 == 1 && m.M22 == 1 && m.M12 == 0 && m.M21 == 0 && m.M33 == 1 && m.M44 == 1
+			&& m.M13 == 0 && m.M23 == 0 && m.M14 == 0 && m.M24 == 0 && m.M34 == 0;
+
+	// A subtree whose image would exceed the layer cache limits is not collapsed, so its children are cached one by one
+	private bool TooLargeForLayerCache()
+	{
+		if (!RenderLayerCache.IsEnabled)
+		{
+			return false;
+		}
+		var scale = CompositionTarget?.RasterizationScale ?? 1;
+		var width = Size.X * scale;
+		var height = Size.Y * scale;
+		return width > RenderLayerCache.MaxTextureSize || height > RenderLayerCache.MaxTextureSize
+			|| width * height > RenderLayerCache.MaxPixels;
+	}
+
+	/// <summary>Layout bounds of this visual's subtree (visible visuals) in its own units, plus the layer cache margin.</summary>
+	private Rect GetSubtreeLayoutBounds()
+	{
+		if (!Matrix4x4.Invert(TotalMatrix, out var toLocal))
+		{
+			return default;
+		}
+		float left = float.MaxValue, top = float.MaxValue, right = float.MinValue, bottom = float.MinValue;
+		foreach (var child in GetChildrenInRenderOrder())
+		{
+			Add(child, toLocal, ref left, ref top, ref right, ref bottom);
+		}
+		if (left > right || top > bottom)
+		{
+			return default;
+		}
+		var margin = RenderLayerCache.BoundsMargin;
+		return new Rect(left - margin, top - margin, right - left + 2 * margin, bottom - top + 2 * margin);
+
+		static void Add(Visual visual, Matrix4x4 toLocal, ref float left, ref float top, ref float right, ref float bottom)
+		{
+			if (!visual.IsVisible || visual.Opacity == 0)
+			{
+				return;
+			}
+			if (visual.Size.X > 0 && visual.Size.Y > 0)
+			{
+				var m = visual.TotalMatrix * toLocal;
+				Span<Vector2> corners = stackalloc Vector2[]
+				{
+					Vector2.Transform(Vector2.Zero, m),
+					Vector2.Transform(new Vector2(visual.Size.X, 0), m),
+					Vector2.Transform(new Vector2(0, visual.Size.Y), m),
+					Vector2.Transform(visual.Size, m),
+				};
+				foreach (var p in corners)
+				{
+					left = MathF.Min(left, p.X);
+					top = MathF.Min(top, p.Y);
+					right = MathF.Max(right, p.X);
+					bottom = MathF.Max(bottom, p.Y);
+				}
+			}
+			foreach (var child in visual.GetChildrenInRenderOrder())
+			{
+				Add(child, toLocal, ref left, ref top, ref right, ref bottom);
 			}
 		}
 	}
