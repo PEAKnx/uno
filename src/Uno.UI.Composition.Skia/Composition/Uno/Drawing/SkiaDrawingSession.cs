@@ -156,11 +156,9 @@ internal class SkiaDrawingSession : IDrawingSession
 
 	public void DrawRoundedRectBorder(in RoundRectangle outer, in RoundRectangle inner, Color color)
 	{
-		// Annulus = outer round rect with the inner round rect clipped OUT (Difference), then filled.
-		_canvas.Save();
-		_canvas.ClipRoundRect(ToSKInner(inner), SKClipOperation.Difference, true);
-		_canvas.DrawRoundRect(ToSK(outer), FillPaint(color));
-		_canvas.Restore();
+		// Annulus = outer round rect minus the inner one, as one draw: a GPU backend draws it analytically, while an
+		// antialiased difference clip needs a coverage mask (rasterized on the CPU) for every border
+		_canvas.DrawRoundRectDifference(ToSK(outer), ToSKInner(inner), FillPaint(color));
 	}
 
 	public void DrawPath(IGeometry geometry, Color color)
