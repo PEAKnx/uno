@@ -134,8 +134,13 @@ internal abstract class FrameBufferRenderer
 		{
 			_overlayInPresentedFrame = overlay is not null;
 		}
-		return acquired;
+		// Nothing visible changed and the retained target still holds what is on screen: presenting it would only
+		// spend a flip (a vblank) that the next real frame then waits for
+		return acquired && !(SkipsUnchangedFrames && s_skipUnchanged && ct.LastPresentUnchanged);
 	}
+
+	// UNO_FRAMEBUFFER_FLIP_UNCHANGED=1 presents unchanged frames as well
+	private static readonly bool s_skipUnchanged = Environment.GetEnvironmentVariable("UNO_FRAMEBUFFER_FLIP_UNCHANGED") != "1";
 
 	/// <summary>The negotiated context this renderer drives.</summary>
 	protected ISwapChain? SwapChain => _swapChain;

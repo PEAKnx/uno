@@ -240,6 +240,12 @@ public partial class CompositionTarget
 	/// </summary>
 	internal double PendingDamageCoverage { get; private set; } = 1;
 
+	/// <summary>
+	/// Render thread: the last <see cref="OnNativePlatformFrameRequested"/> left a preserving target as it was (the
+	/// frame changed nothing visible), so a host whose screen already shows that target's contents need not present it.
+	/// </summary>
+	internal bool LastPresentUnchanged { get; private set; }
+
 	// Set by Draw, raised once the swapchain presented; only touched from the presenting thread.
 	private (long Sequence, bool Unchanged, bool Partial)? _pendingPresent;
 
@@ -535,6 +541,7 @@ public partial class CompositionTarget
 				ReturnFrame(lastRenderedFrame);
 				return lastRenderedFrame.nativeElementClipPath;
 			}
+			LastPresentUnchanged = false;
 			PendingDamageCoverage = GetDamageCoverage(lastRenderedFrame.damage, xamlRootBounds,
 				_lastCanvasSize != xamlRootBounds || _lastRasterizationScale != rasterizationScale);
 			// The swapchain owns sizing/caching: acquire every frame at the DPI-scaled bounds; it returns the cached
@@ -621,6 +628,7 @@ public partial class CompositionTarget
 			}
 
 			_lastDrawnSequence = lastRenderedFrame.frame.Sequence;
+			LastPresentUnchanged = presentedUnchanged;
 			if (FramePresented is not null)
 			{
 				_pendingPresent = (lastRenderedFrame.frame.Sequence, presentedUnchanged, useDamage);
