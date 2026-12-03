@@ -17,5 +17,11 @@ namespace Uno.UI.Composition
 		/// (e.g. SVG) renders to fill it, so it stays crisp at any size. Fixed-size sources may ignore it.</param>
 		internal void Paint(IDrawingSession session, float opacity, global::Windows.Foundation.Rect bounds);
 		internal Vector2 Size { get; }
+
+		/// <summary>
+		/// The surface can paint something else in every frame (e.g. another visual's content), so a visual painting
+		/// it is not cached. A static surface (a parsed SVG) returns false and is cached like any other content.
+		/// </summary>
+		internal bool RepaintsEveryFrame => true;
 	}
 }
