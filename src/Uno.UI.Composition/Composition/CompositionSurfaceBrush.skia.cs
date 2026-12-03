@@ -19,7 +19,7 @@ namespace Microsoft.UI.Composition
 			set => SetObjectProperty(ref _monochromeColor, value);
 		}
 
-		internal override bool RequiresRepaintOnEveryFrame => Surface is IPaintableSurface;
+		internal override bool RequiresRepaintOnEveryFrame => Surface is IPaintableSurface { RepaintsEveryFrame: true };
 
 		Vector2? ISizedBrush.Size => Surface switch
 		{

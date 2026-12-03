@@ -20,6 +20,9 @@ internal sealed class CompositionSvgSurface : CompositionObject, ICompositionSur
 	// Like image surfaces, it never animates: it shares the compositor rather than creating one per load.
 	public CompositionSvgSurface(ISvgDocument document) : base(Compositor.GetSharedCompositor()) => _document = document;
 
+	// A parsed document draws the same at a given size: a new source comes with a new surface
+	bool IPaintableSurface.RepaintsEveryFrame => false;
+
 	Vector2 IPaintableSurface.Size
 	{
 		get
