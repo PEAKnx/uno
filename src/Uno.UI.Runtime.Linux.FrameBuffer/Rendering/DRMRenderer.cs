@@ -50,6 +50,9 @@ namespace Uno.UI.Runtime
 		// GEM handles imported into the display card, by framebuffer id
 		private readonly System.Collections.Concurrent.ConcurrentDictionary<uint, uint> _importedHandles = new();
 		private IntPtr _currentBo;
+		// Page-flip thread: the buffer of the flip in flight, and one drawn ahead waiting for it to land
+		private IntPtr _flipBo;
+		private IntPtr _queuedBo;
 		private readonly uint _crtc;
 		private readonly uint _encoder;
 		// One word, so a request made while a flip is in flight can never slip between the flip handler's
@@ -349,6 +352,10 @@ namespace Uno.UI.Runtime
 						// Only one flip can be queued; the flip handler draws and flips the newest content once it lands.
 						if (Interlocked.CompareExchange(ref _flipState, FlipInFlightWithPending, FlipInFlight) == FlipInFlight)
 						{
+							if (s_pipelined)
+							{
+								WakePageFlipThread();
+							}
 							return;
 						}
 						break;
@@ -391,28 +398,83 @@ namespace Uno.UI.Runtime
 					_glDisable?.Invoke(GL_SCISSOR_TEST);
 					_retained!.BlitToDefault();
 				}
-				if (!EglHelper.EglSwapBuffers(_eglDisplay, _eglSurface))
-				{
-					if (this.Log().IsEnabled(LogLevel.Error))
-					{
-						this.Log().Error($"{nameof(EglHelper.EglSwapBuffers)} failed.");
-					}
-				}
+				SwapBuffers();
 			}
-			var nextBo = LibDrm.gbm_surface_lock_front_buffer(_gbmTargetSurface);
-			if (nextBo == IntPtr.Zero)
+			Flip(LockFrontBuffer());
+			TryDrawAhead();
+		}
+
+		private void SwapBuffers()
+		{
+			if (!EglHelper.EglSwapBuffers(_eglDisplay, _eglSurface) && this.Log().IsEnabled(LogLevel.Error))
+			{
+				this.Log().Error($"{nameof(EglHelper.EglSwapBuffers)} failed.");
+			}
+		}
+
+		private IntPtr LockFrontBuffer()
+		{
+			var bo = LibDrm.gbm_surface_lock_front_buffer(_gbmTargetSurface);
+			if (bo == IntPtr.Zero)
 			{
 				throw new InvalidOperationException($"{nameof(LibDrm.gbm_surface_lock_front_buffer)} failed");
 			}
+			return bo;
+		}
 
-			LibDrm.gbm_surface_release_buffer(_gbmTargetSurface, _currentBo);
-			_currentBo = nextBo;
-
-			var fb = CreateFbForBo(nextBo);
+		// The buffer on screen is released once the flip away from it landed (OnPageFlipCore): a buffer drawn ahead
+		// must not reuse it while it is still scanned out.
+		private unsafe void Flip(IntPtr bo)
+		{
+			var fb = CreateFbForBo(bo);
 			var res = LibDrm.drmModePageFlip(_card, _crtc, fb, LibDrm.DrmModePageFlip.Event, (void*)GCHandle.ToIntPtr(_selfHandle));
 			if (res != 0)
 			{
+				LibDrm.gbm_surface_release_buffer(_gbmTargetSurface, bo);
 				throw new InvalidOperationException($"{nameof(LibDrm.drmModePageFlip)} failed ({res})");
+			}
+			_flipBo = bo;
+		}
+
+		// Pipelined flips: a request made while a flip is in flight is drawn right away into a free buffer, which the
+		// flip handler submits as soon as the flip in flight lands. Otherwise drawing only starts after the flip
+		// landed, and a frame whose GPU work misses that vblank takes two (x64 ControlMicro: ~20 instead of ~30 FPS).
+		// Page-flip thread only. UNO_FRAMEBUFFER_PIPELINED_FLIPS=0 turns it off.
+		private static readonly bool s_pipelined = Environment.GetEnvironmentVariable("UNO_FRAMEBUFFER_PIPELINED_FLIPS") != "0";
+
+		private void TryDrawAhead()
+		{
+			if (!s_pipelined || _disposed || _displayOff || _queuedBo != IntPtr.Zero || _flipBo == IntPtr.Zero
+				|| Volatile.Read(ref _flipState) != FlipInFlightWithPending
+				|| LibDrm.gbm_surface_has_free_buffers(_gbmTargetSurface) == 0
+				|| Interlocked.CompareExchange(ref _flipState, FlipInFlight, FlipInFlightWithPending) != FlipInFlightWithPending)
+			{
+				return;
+			}
+
+			try
+			{
+				if (!Render())
+				{
+					// Nothing new; the flip in flight goes idle when it lands unless a request comes in meanwhile
+					return;
+				}
+				using (MakeCurrent())
+				{
+					if (_target?.FramebufferId is { } id && id != DefaultFramebuffer)
+					{
+						_glDisable?.Invoke(GL_SCISSOR_TEST);
+						_retained!.BlitToDefault();
+					}
+					SwapBuffers();
+				}
+				_queuedBo = LockFrontBuffer();
+			}
+			catch (Exception e)
+			{
+				this.LogError()?.Error($"Drawing ahead of the DRM flip failed: {e}");
+				// The flip handler draws the request once the flip in flight lands
+				Interlocked.CompareExchange(ref _flipState, FlipInFlightWithPending, FlipInFlight);
 			}
 		}
 
@@ -486,6 +548,7 @@ namespace Uno.UI.Runtime
 						RunGpuWork();
 					}
 					OnRequested();
+					TryDrawAhead();
 				}
 			}
 		}
@@ -508,6 +571,23 @@ namespace Uno.UI.Runtime
 		{
 			try
 			{
+				if (_flipBo != IntPtr.Zero)
+				{
+					LibDrm.gbm_surface_release_buffer(_gbmTargetSurface, _currentBo);
+					_currentBo = _flipBo;
+					_flipBo = IntPtr.Zero;
+				}
+				if (_queuedBo != IntPtr.Zero)
+				{
+					// Still in flight; requests made meanwhile stay pending. Also while the display goes off: DPMS is set
+					// only after the last flip landed (SetDisplayOn).
+					var queued = _queuedBo;
+					_queuedBo = IntPtr.Zero;
+					Flip(queued);
+					TryDrawAhead();
+					return;
+				}
+
 				// Only a CAS may return the gate to idle: a request can turn InFlight into InFlightWithPending at any
 				// point, and an unconditional write would discard it with nothing left to ask again.
 				while (true)
