@@ -233,6 +233,13 @@ public partial class CompositionTarget
 	/// </summary>
 	internal bool SkipRepaintOfPresentedFrame { get; set; }
 
+	/// <summary>
+	/// Render thread, valid inside <see cref="ISwapChain.AcquireRenderTarget"/>: the share of the window the frame
+	/// about to be drawn repaints (0 nothing changed, 1 whole). A host that retains its pixels in an extra buffer can
+	/// draw a largely changed frame straight into the presented one instead, saving the copy.
+	/// </summary>
+	internal double PendingDamageCoverage { get; private set; } = 1;
+
 	// Set by Draw, raised once the swapchain presented; only touched from the presenting thread.
 	private (long Sequence, bool Unchanged, bool Partial)? _pendingPresent;
 
@@ -528,6 +535,8 @@ public partial class CompositionTarget
 				ReturnFrame(lastRenderedFrame);
 				return lastRenderedFrame.nativeElementClipPath;
 			}
+			PendingDamageCoverage = GetDamageCoverage(lastRenderedFrame.damage, xamlRootBounds,
+				_lastCanvasSize != xamlRootBounds || _lastRasterizationScale != rasterizationScale);
 			// The swapchain owns sizing/caching: acquire every frame at the DPI-scaled bounds; it returns the cached
 			// target while the size is unchanged and recreates it on resize.
 			var target = swapChain.AcquireRenderTarget(
@@ -665,6 +674,24 @@ public partial class CompositionTarget
 		}
 
 		frameToDelete?.OnPipelineReleased();
+	}
+
+	private static double GetDamageCoverage(Rect[]? damage, Size bounds, bool resized)
+	{
+		if (resized || _forceFullRepaint)
+		{
+			return 1;
+		}
+		if (damage is null)
+		{
+			return 0;
+		}
+		var area = 0d;
+		foreach (var r in damage)
+		{
+			area += r.Width * r.Height;
+		}
+		return Math.Min(1, area / (bounds.Width * bounds.Height));
 	}
 
 	void ICompositionTarget.AddDamage(Rect bounds)

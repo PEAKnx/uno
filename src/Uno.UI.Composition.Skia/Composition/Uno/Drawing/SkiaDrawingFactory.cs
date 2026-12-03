@@ -31,6 +31,8 @@ internal sealed class SkiaDrawingFactory :
 	private SKSurface? _glSurface;
 	private int _glWidth;
 	private int _glHeight;
+	private uint _glFramebufferId;
+	private int _glSamples;
 
 	// Metal state (built lazily on the first Metal present from the host's device/queue). The per-frame texture
 	// changes, so the render target + surface are recreated each present; the GRContext is cached.
@@ -199,7 +201,8 @@ internal sealed class SkiaDrawingFactory :
 			}
 		}
 
-		if (_glSurface is null || gl.Width != _glWidth || gl.Height != _glHeight)
+		// A host may switch framebuffers at the same size (a retained one or the window's own)
+		if (_glSurface is null || gl.Width != _glWidth || gl.Height != _glHeight || gl.FramebufferId != _glFramebufferId || gl.SampleCount != _glSamples)
 		{
 			// Drop the cache (fields and keys together) before rebuilding: a failed wrap must leave nothing behind
 			// that a later frame could mistake for a live surface, or the window never recovers.
@@ -228,6 +231,8 @@ internal sealed class SkiaDrawingFactory :
 			_glSurface = surface;
 			_glWidth = gl.Width;
 			_glHeight = gl.Height;
+			_glFramebufferId = gl.FramebufferId;
+			_glSamples = gl.SampleCount;
 		}
 
 		// A host that retains through its own framebuffer blits with raw GL calls at present, which rebinds

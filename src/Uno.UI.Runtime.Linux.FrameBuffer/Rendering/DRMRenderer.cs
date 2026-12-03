@@ -767,18 +767,44 @@ namespace Uno.UI.Runtime
 		protected override IRenderTarget CreateTarget(int width, int height)
 			=> _target = new DRMGLRenderTarget(width, height, _samples, _stencil, _colorFormat, DefaultFramebuffer);
 
+		// A frame repainting at least this share of the screen is drawn straight into the GBM buffer: the copy out of
+		// the retained framebuffer costs more than the partial repaint saves (CM5 scrolling: ~48 instead of ~58 FPS).
+		// The retained framebuffer then misses that frame and the next frame drawn into it repaints whole.
+		// UNO_FRAMEBUFFER_DIRECT_DAMAGE=<0..1>, 1 or more never draws direct.
+		private static readonly double s_directDamage =
+			double.TryParse(Environment.GetEnvironmentVariable("UNO_FRAMEBUFFER_DIRECT_DAMAGE"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : 0.5;
+		private bool _retainedStale;
+		private DRMGLRenderTarget? _otherTarget;
+
 		// Render thread, context current
 		protected override IRenderTarget AcquireTarget(int width, int height)
 		{
 			var context = (FrameBufferGraphicsContext)SwapChain!;
+			var coverage = _host.RootElement?.Visual.CompositionTarget is CompositionTarget ct ? ct.PendingDamageCoverage : 1;
+			var direct = _retained is not null && coverage > 0 && coverage >= s_directDamage;
 			var preserved = false;
-			var retained = _retained is not null && _retained.TryResize(width, height, out preserved);
-			context.RetainedContents = retained && preserved;
+			var retained = !direct && _retained is not null && _retained.TryResize(width, height, out preserved);
+			context.RetainedContents = retained && preserved && !_retainedStale;
+			if (retained)
+			{
+				_retainedStale = false;
+			}
+			else if (direct)
+			{
+				_retainedStale = true;
+			}
 			var id = retained ? _retained!.FramebufferId : DefaultFramebuffer;
 			if (_target is { } t && t.Width == width && t.Height == height && t.FramebufferId == id)
 			{
 				return t;
 			}
+			if (_otherTarget is { } o && o.Width == width && o.Height == height && o.FramebufferId == id)
+			{
+				(_otherTarget, _target) = (_target, o);
+				FrameBufferGpu.ResetSurface();
+				return o;
+			}
+			_otherTarget = _target;
 			if (retained && _glDisable is null)
 			{
 				var p = EglHelper.EglGetProcAddress("glDisable");
