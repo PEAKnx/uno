@@ -1,9 +1,11 @@
 // Added by PEAKnx GmbH (2026), see https://github.com/PEAKnx/uno/commits/pnx/7.0.65
 #nullable enable
 using System;
+using Microsoft.UI;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using SkiaSharp;
 using Uno.WinUI.Graphics2DSK;
 using Windows.Foundation;
@@ -28,6 +30,8 @@ internal sealed class WpeCanvasElement : SKCanvasElement
 		// The page gets every gesture (as WebView2 on Windows): an ancestor ScrollViewer or FlipView would take over a
 		// touch drifting sideways, the contact ended for WebKit mid-gesture and scrolling stopped until the next touch
 		ManipulationMode = ManipulationModes.None;
+		// Uno 7: a canvas visual is hit only with a background shape (BorderVisual.HitTest); without one the page got no input at all
+		Background = new SolidColorBrush(Colors.Transparent);
 		Loaded += (_, _) => _scale = XamlRoot?.RasterizationScale ?? 1;
 		PointerPressed += (s, e) => OnPointer(e, 0);
 		PointerMoved += (s, e) => OnPointer(e, 1);
