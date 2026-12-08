@@ -352,10 +352,7 @@ namespace Uno.UI.Runtime
 						// Only one flip can be queued; the flip handler draws and flips the newest content once it lands.
 						if (Interlocked.CompareExchange(ref _flipState, FlipInFlightWithPending, FlipInFlight) == FlipInFlight)
 						{
-							if (s_pipelined)
-							{
-								WakePageFlipThread();
-							}
+							WakePageFlipThread();
 							return;
 						}
 						break;
@@ -439,12 +436,10 @@ namespace Uno.UI.Runtime
 		// Pipelined flips: a request made while a flip is in flight is drawn right away into a free buffer, which the
 		// flip handler submits as soon as the flip in flight lands. Otherwise drawing only starts after the flip
 		// landed, and a frame whose GPU work misses that vblank takes two (x64 ControlMicro: ~20 instead of ~30 FPS).
-		// Page-flip thread only. UNO_FRAMEBUFFER_PIPELINED_FLIPS=0 turns it off.
-		private static readonly bool s_pipelined = Environment.GetEnvironmentVariable("UNO_FRAMEBUFFER_PIPELINED_FLIPS") != "0";
-
+		// Page-flip thread only.
 		private void TryDrawAhead()
 		{
-			if (!s_pipelined || _disposed || _displayOff || _queuedBo != IntPtr.Zero || _flipBo == IntPtr.Zero
+			if (_disposed || _displayOff || _queuedBo != IntPtr.Zero || _flipBo == IntPtr.Zero
 				|| Volatile.Read(ref _flipState) != FlipInFlightWithPending
 				|| LibDrm.gbm_surface_has_free_buffers(_gbmTargetSurface) == 0
 				|| Interlocked.CompareExchange(ref _flipState, FlipInFlight, FlipInFlightWithPending) != FlipInFlightWithPending)
@@ -770,9 +765,7 @@ namespace Uno.UI.Runtime
 		// A frame repainting at least this share of the screen is drawn straight into the GBM buffer: the copy out of
 		// the retained framebuffer costs more than the partial repaint saves (CM5 scrolling: ~48 instead of ~58 FPS).
 		// The retained framebuffer then misses that frame and the next frame drawn into it repaints whole.
-		// UNO_FRAMEBUFFER_DIRECT_DAMAGE=<0..1>, 1 or more never draws direct.
-		private static readonly double s_directDamage =
-			double.TryParse(Environment.GetEnvironmentVariable("UNO_FRAMEBUFFER_DIRECT_DAMAGE"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : 0.5;
+		private const double DirectDamageShare = 0.5;
 		private bool _retainedStale;
 		private DRMGLRenderTarget? _otherTarget;
 
@@ -781,7 +774,7 @@ namespace Uno.UI.Runtime
 		{
 			var context = (FrameBufferGraphicsContext)SwapChain!;
 			var coverage = _host.RootElement?.Visual.CompositionTarget is CompositionTarget ct ? ct.PendingDamageCoverage : 1;
-			var direct = _retained is not null && coverage > 0 && coverage >= s_directDamage;
+			var direct = _retained is not null && coverage > 0 && coverage >= DirectDamageShare;
 			var preserved = false;
 			var retained = !direct && _retained is not null && _retained.TryResize(width, height, out preserved);
 			context.RetainedContents = retained && preserved && !_retainedStale;
