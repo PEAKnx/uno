@@ -223,13 +223,17 @@ public partial class CompositionTarget
 	// Sequence of the frame drawn last by Draw; only touched from the presenting thread.
 	private long _lastDrawnSequence;
 
+	// What the last Draw's host overlay was (null: none); only touched from the presenting thread.
+	private long? _lastOverlayVersion;
+	private Rect[]? _lastOverlayBounds;
+	private Matrix4x4? _lastRootTransform;
+
 	/// <summary>
 	/// Opt-in for hosts whose screen keeps showing the last presented buffer when a frame request draws nothing (e.g.
 	/// DRM page flips): a native frame request that would only draw the frame already presented again draws and
 	/// presents nothing. Saves a full repaint per request on hosts that answer a request at once, before the UI thread
-	/// recorded the new content. The host sets it before each <see cref="OnNativePlatformFrameRequested"/> call (off
-	/// while its overlay has to be drawn) and learns from <see cref="ISwapChain.AcquireRenderTarget"/> whether
-	/// anything was drawn.
+	/// recorded the new content. A request with an unchanged <see cref="IHostOverlay"/> (or none) is skipped as well. The
+	/// host learns from <see cref="ISwapChain.AcquireRenderTarget"/> whether anything was drawn.
 	/// </summary>
 	internal bool SkipRepaintOfPresentedFrame { get; set; }
 
@@ -373,14 +377,6 @@ public partial class CompositionTarget
 			_phaseRecordTicks += phaseT1 - phaseT0;
 			_phaseFinishTicks += phaseT2 - phaseT1;
 		}
-		// The FPS overlay paints translucent, antialiased pixels straight onto the target after the replay, so its
-		// area has to be damaged too — left out, it would composite over a region this frame never cleared and
-		// accumulate on top of the previous frame's panel.
-		if (_fpsHelper.TryGetOverlayBounds() is { } overlayBounds)
-		{
-			frameDamage.UnionRect(overlayBounds);
-		}
-
 		// Snapped with the scale the present path will apply. If the scale changes before the frame is presented,
 		// that present sees `resized` and skips the damage clip entirely, so a stale value here cannot be used.
 		float damageScale;
@@ -489,7 +485,7 @@ public partial class CompositionTarget
 		this.LogTrace()?.Trace($"CompositionTarget#{GetHashCode()}: {nameof(Render)} ends");
 	}
 
-	private IGeometry Draw(ISwapChain swapChain, Matrix4x4? rootTransform = null, Action<IDrawingSession>? overlay = null)
+	private IGeometry Draw(ISwapChain swapChain, Matrix4x4? rootTransform = null, IHostOverlay? overlay = null)
 	{
 		this.LogTrace()?.Trace($"CompositionTarget#{GetHashCode()}: {nameof(Draw)}");
 		var phaseDrawT0 = _logFramePhases ? Stopwatch.GetTimestamp() : 0;
@@ -532,28 +528,35 @@ public partial class CompositionTarget
 				// the canvas to 0x0 which may crash on some targets
 				return lastRenderedFrame.nativeElementClipPath;
 			}
+			var resized = _lastCanvasSize != xamlRootBounds || _lastRasterizationScale != rasterizationScale
+				|| _lastRootTransform != rootTransform;
+			// The FPS counter changes without a new frame, so it is drawn on every request
 			if (SkipRepaintOfPresentedFrame
+				&& !resized
 				&& lastRenderedFrame.frame.Sequence == _lastDrawnSequence
-				&& _lastCanvasSize == xamlRootBounds
-				&& _lastRasterizationScale == rasterizationScale)
+				&& !FrameRenderHelper.FpsHelper.IsEnabled
+				&& overlay?.Version == _lastOverlayVersion)
 			{
 				// Already on screen: nothing to draw (opt-in, see SkipRepaintOfPresentedFrame)
 				ReturnFrame(lastRenderedFrame);
 				return lastRenderedFrame.nativeElementClipPath;
 			}
 			LastPresentUnchanged = false;
-			PendingDamageCoverage = GetDamageCoverage(lastRenderedFrame.damage, xamlRootBounds,
-				_lastCanvasSize != xamlRootBounds || _lastRasterizationScale != rasterizationScale);
+
+			// The frame is repainted under the overlay's old and new area: what it drew last frame has to go, and what
+			// it draws now lands on freshly replayed pixels instead of blending into its previous copy.
+			var damage = WithOverlayDamage(lastRenderedFrame.damage, overlay?.Bounds, _lastOverlayBounds, _fpsHelper.TryGetOverlayBounds(), xamlRootBounds, rasterizationScale);
+			PendingDamageCoverage = GetDamageCoverage(damage, xamlRootBounds, resized);
 			// The swapchain owns sizing/caching: acquire every frame at the DPI-scaled bounds; it returns the cached
 			// target while the size is unchanged and recreates it on resize.
 			var target = swapChain.AcquireRenderTarget(
 				(int)Math.Round(xamlRootBounds.Width * rasterizationScale),
 				(int)Math.Round(xamlRootBounds.Height * rasterizationScale));
-			var resized = _lastCanvasSize != xamlRootBounds || _lastRasterizationScale != rasterizationScale;
 			if (resized)
 			{
 				_lastCanvasSize = xamlRootBounds;
 				_lastRasterizationScale = rasterizationScale;
+				_lastRootTransform = rootTransform;
 				_lastScaledNativeClipPath = null;
 			}
 
@@ -562,34 +565,29 @@ public partial class CompositionTarget
 			// Partial repaint: when unresized and the host preserves the target's pixels, the present is told which
 			// regions changed and may repaint only those. Settled before the session opens, because a backend may
 			// confine the whole session to them -- so anything drawn outside the region rules it out.
-			var hasDamage = !resized && lastRenderedFrame.damage is { Length: > 0 };
+			var hasDamage = !resized && damage is { Length: > 0 };
 			var preservesContents = swapChain.PreservesContents;
 			var damageEligible = hasDamage && preservesContents;
 			// Debug overlay paints the would-be damage region on a full repaint; deliberately not gated on
 			// PreservesContents so the viz works on full-repaint targets too.
 			var overlayEnabled = global::Uno.UI.FeatureConfiguration.Rendering.DamageRegionOverlay;
-			// The frame counter and a host overlay (e.g. the framebuffer cursor) draw wherever they like, which no
-			// damage region accounts for; both are diagnostics or rare, so they simply repaint the frame whole.
-			var drawsOutsideDamage = FrameRenderHelper.FpsHelper.IsEnabled || overlay is not null;
 			// A host orientation transform moves the regions: one that keeps rectangles axis-aligned (a rotation by a
 			// multiple of 90 degrees plus a translation) maps them along; any other transform repaints the frame whole.
-			var useDamage = damageEligible && !overlayEnabled && !_forceFullRepaint && !drawsOutsideDamage
+			var useDamage = damageEligible && !overlayEnabled && !_forceFullRepaint
 				&& (rootTransform is null || IsAxisAligned(rootTransform.Value));
 
 			using var fpsHelperDisposable = _fpsHelper.BeginFrame();
 			var presentedUnchanged = false;
-			using (var present = BeginPresent(renderer, target, useDamage ? ToDevicePixels(lastRenderedFrame.damage!, rasterizationScale, rootTransform) : default))
+			using (var present = BeginPresent(renderer, target, useDamage ? ToDevicePixels(damage!, rasterizationScale, rootTransform) : default))
 			{
 				// Detach returns null both for "nothing was damaged" and for "no damage information", but a frame
 				// is only ever recorded with tracking on, so on an unresized frame null means nothing changed. The
 				// target still holds the previous frame, so the clear+replay is skipped rather than repainted whole.
-				// Not under an overlay: it has to land on a fresh frame, or it blends into its last copy.
 				var nothingChanged = !resized
-					&& lastRenderedFrame.damage is null
+					&& damage is null
 					&& preservesContents
 					&& !overlayEnabled
-					&& !_forceFullRepaint
-					&& !drawsOutsideDamage;
+					&& !_forceFullRepaint;
 				presentedUnchanged = nothingChanged;
 
 				// Scaling (DPI) is applied through the neutral session so it works for any backend.
@@ -618,16 +616,18 @@ public partial class CompositionTarget
 				present.Restore();
 				if (overlayEnabled && hasDamage)
 				{
-					DrawDamageRegionOverlay(present, lastRenderedFrame.damage!);
+					DrawDamageRegionOverlay(present, damage!);
 				}
 				_fpsHelper.DrawFps(present);
 				// A host overlay (e.g. the framebuffer software cursor) draws on top of the frame, under the same
 				// orientation + DPI transform as the content.
-				overlay?.Invoke(present);
+				overlay?.Draw(present);
 				present.Restore();
 			}
 
 			_lastDrawnSequence = lastRenderedFrame.frame.Sequence;
+			_lastOverlayVersion = overlay?.Version;
+			_lastOverlayBounds = overlay is { Bounds.Count: > 0 } ? [.. overlay.Bounds] : null;
 			LastPresentUnchanged = presentedUnchanged;
 			if (FramePresented is not null)
 			{
@@ -684,6 +684,45 @@ public partial class CompositionTarget
 		frameToDelete?.OnPipelineReleased();
 	}
 
+	// The frame's damage plus where the host overlay and the FPS counter paint now and painted last frame. Both paint
+	// translucent, antialiased pixels over the replay, so their area is cleared by it first or they accumulate.
+	internal static Rect[]? WithOverlayDamage(Rect[]? damage, IReadOnlyList<Rect>? overlay, Rect[]? lastOverlay, Rect? fps, Size bounds, float scale)
+	{
+		if (overlay is not { Count: > 0 } && lastOverlay is null && fps is null)
+		{
+			return damage;
+		}
+
+		using var region = new DamageRegion();
+		if (damage is not null)
+		{
+			foreach (var r in damage)
+			{
+				region.UnionRect(r);
+			}
+		}
+		if (overlay is not null)
+		{
+			foreach (var r in overlay)
+			{
+				region.UnionRect(r);
+			}
+		}
+		if (lastOverlay is not null)
+		{
+			foreach (var r in lastOverlay)
+			{
+				region.UnionRect(r);
+			}
+		}
+		if (fps is { } fpsBounds)
+		{
+			region.UnionRect(fpsBounds);
+		}
+		region.ClampTo(new Rect(0, 0, bounds.Width, bounds.Height));
+		return region.Detach(scale);
+	}
+
 	private static double GetDamageCoverage(Rect[]? damage, Size bounds, bool resized)
 	{
 		if (resized || _forceFullRepaint)
@@ -722,7 +761,7 @@ public partial class CompositionTarget
 
 	// The damage is tracked in logical coordinates, but reaches the present before it has a transform, so it is
 	// handed over in device pixels. The recorded rects are left alone -- the debug overlay still draws them scaled.
-	private static Rect[] ToDevicePixels(Rect[] regions, float scale, Matrix4x4? rootTransform)
+	internal static Rect[] ToDevicePixels(Rect[] regions, float scale, Matrix4x4? rootTransform)
 	{
 		if (scale == 1f && rootTransform is null)
 		{
@@ -749,7 +788,7 @@ public partial class CompositionTarget
 
 	// A 2D transform that maps axis-aligned rectangles onto axis-aligned rectangles: a rotation by a multiple of 90
 	// degrees (or an axis scale/flip) plus a translation, nothing in z.
-	private static bool IsAxisAligned(Matrix4x4 m)
+	internal static bool IsAxisAligned(Matrix4x4 m)
 		=> m.M13 == 0 && m.M23 == 0 && m.M31 == 0 && m.M32 == 0 && m.M34 == 0 && m.M14 == 0 && m.M24 == 0
 			&& m.M33 == 1 && m.M44 == 1
 			&& ((IsZero(m.M12) && IsZero(m.M21)) || (IsZero(m.M11) && IsZero(m.M22)));

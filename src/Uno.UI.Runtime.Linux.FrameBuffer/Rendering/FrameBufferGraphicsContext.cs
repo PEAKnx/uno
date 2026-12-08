@@ -22,15 +22,10 @@ internal sealed class FrameBufferGraphicsContext : ISwapChain, IGLDeviceContext
 	// The software path composes into one persistent CPU buffer. The DRM/GLES path presents through 2-3 rotating GBM
 	// buffers, where the acquired one still holds the content of a flip or two ago, so it composes into a retained
 	// framebuffer that is copied into the GBM buffer at present (RetainedContents, set per frame by the renderer).
-	// The mouse cursor is composed into the target too, so while it is drawn the frame has to be repainted whole,
-	// otherwise every position it passed through stays behind.
-	public bool PreservesContents => (Kind == GraphicsContextKind.Software || RetainedContents) && !ComposesCursorOverlay;
+	public bool PreservesContents => Kind == GraphicsContextKind.Software || RetainedContents;
 
 	/// <summary>Set by the GL renderer each frame: the acquired target still holds the previous frame.</summary>
 	internal bool RetainedContents { get; set; }
-
-	/// <summary>Set by <see cref="FrameBufferRenderer"/> each frame: whether it composes the cursor into the target.</summary>
-	internal bool ComposesCursorOverlay { get; set; }
 
 	// GL device face (used only when Kind == OpenGLES): supplies the GLES proc-address loader.
 	public Func<string, nint> GetProcAddress => static name => EglHelper.EglGetProcAddress(name);

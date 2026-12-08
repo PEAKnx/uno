@@ -1,5 +1,8 @@
 ﻿using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Numerics;
+using Microsoft.UI.Xaml.Media;
 using Windows.Foundation;
 using Windows.Graphics.Display;
 using Uno.UI.Composition.Drawing;
@@ -13,8 +16,6 @@ namespace Uno.UI.Runtime;
 internal abstract class FrameBufferRenderer
 {
 	protected readonly IXamlRootHost _host;
-	private readonly float _cursorRadius;
-	private readonly Color _cursorColor;
 	private readonly bool? _cursorVisible;
 	private bool _receivedMouseEvent;
 
@@ -23,9 +24,8 @@ internal abstract class FrameBufferRenderer
 	protected FrameBufferRenderer(IXamlRootHost host, MouseIndicatorOptions mouseIndicatorOptions)
 	{
 		_host = host;
-		_cursorRadius = mouseIndicatorOptions.MouseCursorRadius;
 		var c = mouseIndicatorOptions.MouseCursorColor;
-		_cursorColor = Color.FromArgb(c.A, c.R, c.G, c.B);
+		_overlay = new HostOverlay(mouseIndicatorOptions.MouseCursorRadius, Color.FromArgb(c.A, c.R, c.G, c.B));
 		_cursorVisible = mouseIndicatorOptions.ShowMouseCursor;
 		_receivedMouseEvent = FrameBufferPointerInputSource.Instance.ReceivedMouseEvent;
 		FrameBufferPointerInputSource.Instance.MouseEventReceived += OnMouseEventReceived;
@@ -44,8 +44,7 @@ internal abstract class FrameBufferRenderer
 	protected DRMBusyIndicator? BusyIndicator { get; set; }
 
 	private ISwapChain? _swapChain;
-	// Render thread: the last drawn frame had a host overlay
-	private bool _overlayInPresentedFrame;
+	private readonly HostOverlay _overlay;
 	private IDrawingFactory? _rendererFactory;
 
 	/// <summary>Wires the negotiated context this renderer drives (its <c>AcquireRenderTarget</c> is routed here).</summary>
@@ -77,47 +76,31 @@ internal abstract class FrameBufferRenderer
 		};
 
 		var rootTransform = BuildOrientationMatrix(degrees, transX, transY);
-		Action<IDrawingSession>? overlay = (_cursorVisible ?? _receivedMouseEvent) ? DrawCursor : null;
+		var gpuHook = false;
 		if (FrameBufferGpu.HasSurface)
 		{
-			// The GPU work does not draw: run it before the frame, which then needs no overlay (an overlay rules out a
-			// partial repaint)
+			// The GPU work does not draw: run it before the frame
 			FrameBufferGpu.RunPending();
 		}
-		else if (FrameBufferGpu.IsUsed)
+		else
 		{
 			// The surface comes from a frame's session: hand this one over
-			var next = overlay;
-			overlay = session =>
-			{
-				FrameBufferGpu.OnFrame(session);
-				next?.Invoke(session);
-			};
-		}
-		if (BusyIndicator is { IsShowing: true } busy)
-		{
-			var cursor = overlay;
-			var windowSize = FrameBufferWindowWrapper.Instance.Bounds.Size;
-			overlay = session =>
-			{
-				busy.Draw(session, windowSize);
-				cursor?.Invoke(session);
-			};
+			gpuHook = FrameBufferGpu.IsUsed;
 		}
 
+		var overlay = _overlay.Update(
+			(_cursorVisible ?? _receivedMouseEvent) ? FrameBufferPointerInputSource.Instance.MousePosition : null,
+			BusyIndicator is { IsShowing: true } busy ? busy : null,
+			FrameBufferWindowWrapper.Instance.Bounds.Size,
+			gpuHook);
+
 		var context = (FrameBufferGraphicsContext)_swapChain!;
-		// The target keeps what an overlay drew: the frame after the last overlay frame repaints whole as well, or the
-		// overlay (busy indicator, cursor) stays behind wherever nothing else changes
-		context.ComposesCursorOverlay = overlay is not null || _overlayInPresentedFrame;
 
 		// Route the context's acquire to this renderer's orientation-aware target creation, reusing the current
 		// target while the physical size is unchanged (portrait swaps width/height for the physical framebuffer).
-		// Only the DRM renderer keeps the presented buffer on screen when nothing is flipped. The overlay has to land
-		// on a fresh frame, and the first GPU work needs a frame to learn its surface.
-		ct.SkipRepaintOfPresentedFrame = SkipsUnchangedFrames
-			&& !(_cursorVisible ?? _receivedMouseEvent)
-			&& BusyIndicator is not { IsShowing: true }
-			&& !FrameBufferGpu.NeedsFrame;
+		// Only the DRM renderer keeps the presented buffer on screen when nothing is flipped. The first GPU work
+		// needs a frame to learn its surface.
+		ct.SkipRepaintOfPresentedFrame = SkipsUnchangedFrames && !FrameBufferGpu.NeedsFrame;
 		var acquired = false;
 		context.SetAcquire((width, height) =>
 		{
@@ -130,17 +113,10 @@ internal abstract class FrameBufferRenderer
 		});
 
 		ct.OnNativePlatformFrameRequested(context, rootTransform, overlay);
-		if (acquired)
-		{
-			_overlayInPresentedFrame = overlay is not null;
-		}
 		// Nothing visible changed and the retained target still holds what is on screen: presenting it would only
 		// spend a flip (a vblank) that the next real frame then waits for
-		return acquired && !(SkipsUnchangedFrames && s_skipUnchanged && ct.LastPresentUnchanged);
+		return acquired && !(SkipsUnchangedFrames && ct.LastPresentUnchanged);
 	}
-
-	// UNO_FRAMEBUFFER_FLIP_UNCHANGED=1 presents unchanged frames as well
-	private static readonly bool s_skipUnchanged = Environment.GetEnvironmentVariable("UNO_FRAMEBUFFER_FLIP_UNCHANGED") != "1";
 
 	/// <summary>The negotiated context this renderer drives.</summary>
 	protected ISwapChain? SwapChain => _swapChain;
@@ -152,15 +128,69 @@ internal abstract class FrameBufferRenderer
 	/// <summary>The renderer presents nothing when <see cref="Render"/> returns false (the screen keeps its buffer).</summary>
 	protected virtual bool SkipsUnchangedFrames => false;
 
-	private void DrawCursor(IDrawingSession session)
+	/// <summary>Cursor, busy indicator and GPU hook of the frame, as one host overlay; render thread only.</summary>
+	private sealed class HostOverlay(float cursorRadius, Color cursorColor) : IHostOverlay
 	{
-		var p = FrameBufferPointerInputSource.Instance.MousePosition;
-		var r = _cursorRadius;
-		var rect = new Rect(p.X - r, p.Y - r, 2 * r, 2 * r);
-		var radius = new Vector2(r, r);
-		session.DrawRoundedRect(
-			new RoundRectangle { Rect = rect, TopLeft = radius, TopRight = radius, BottomRight = radius, BottomLeft = radius },
-			_cursorColor);
+		// Antialiasing margin around the cursor circle
+		private const float CursorMargin = 1;
+
+		private readonly List<Rect> _bounds = new();
+		private long _version;
+		private Point? _cursor;
+		private DRMBusyIndicator? _busy;
+		private Size _windowSize;
+		private bool _gpuHook;
+
+		public IReadOnlyList<Rect> Bounds => _bounds;
+
+		public long Version => _version;
+
+		/// <summary>Null when there is nothing to draw.</summary>
+		public IHostOverlay? Update(Point? cursor, DRMBusyIndicator? busy, Size windowSize, bool gpuHook)
+		{
+			_cursor = cursor;
+			_busy = busy;
+			_windowSize = windowSize;
+			_gpuHook = gpuHook;
+
+			var bounds = new List<Rect>(2);
+			if (cursor is { } p)
+			{
+				var half = cursorRadius + CursorMargin;
+				bounds.Add(new Rect(p.X - half, p.Y - half, 2 * half, 2 * half));
+			}
+			if (busy is not null)
+			{
+				bounds.Add(DRMBusyIndicator.GetBounds(windowSize));
+			}
+
+			// The spinner moves on every frame, the other parts only with their bounds
+			if (busy is not null || !bounds.SequenceEqual(_bounds))
+			{
+				_version++;
+			}
+			_bounds.Clear();
+			_bounds.AddRange(bounds);
+
+			return cursor is null && busy is null && !gpuHook ? null : this;
+		}
+
+		public void Draw(IDrawingSession session)
+		{
+			if (_gpuHook)
+			{
+				FrameBufferGpu.OnFrame(session);
+			}
+			_busy?.Draw(session, _windowSize);
+			if (_cursor is { } p)
+			{
+				var rect = new Rect(p.X - cursorRadius, p.Y - cursorRadius, 2 * cursorRadius, 2 * cursorRadius);
+				var radius = new Vector2(cursorRadius, cursorRadius);
+				session.DrawRoundedRect(
+					new RoundRectangle { Rect = rect, TopLeft = radius, TopRight = radius, BottomRight = radius, BottomLeft = radius },
+					cursorColor);
+			}
+		}
 	}
 
 	// Equivalent to a Skia canvas Translate(transX, transY) followed by RotateDegrees(degrees), packed into the

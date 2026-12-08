@@ -93,6 +93,18 @@ namespace Uno.UI.Runtime
 		}
 
 		/// <summary>Draws the indicator (host overlay: window coordinates, oriented and scaled like the content).</summary>
+		/// <summary>The area <see cref="Draw"/> paints, with a margin for antialiasing.</summary>
+		public static Rect GetBounds(Size windowSize)
+		{
+			var shorter = (float)Math.Min(windowSize.Width, windowSize.Height);
+			var center = GetCenter(windowSize, shorter);
+			var half = shorter * (RingRadius + StrokeWidth / 2) + 2;
+			return new Rect(center.X - half, center.Y - half, 2 * half, 2 * half);
+		}
+
+		private static Vector2 GetCenter(Size windowSize, float shorter)
+			=> new((float)windowSize.Width / 2f, (float)windowSize.Height / 2f - shorter * CenterUp);
+
 		public void Draw(IDrawingSession session, Size windowSize)
 		{
 			if (!_showing)
@@ -100,7 +112,7 @@ namespace Uno.UI.Runtime
 				return;
 			}
 			var shorter = (float)Math.Min(windowSize.Width, windowSize.Height);
-			var center = new Vector2((float)windowSize.Width / 2f, (float)windowSize.Height / 2f - shorter * CenterUp);
+			var center = GetCenter(windowSize, shorter);
 			var stroke = shorter * StrokeWidth;
 			var ring = shorter * RingRadius;
 			var phase = Stopwatch.GetTimestamp() * 1000 / Stopwatch.Frequency % RevolutionMs * 360f / RevolutionMs;
