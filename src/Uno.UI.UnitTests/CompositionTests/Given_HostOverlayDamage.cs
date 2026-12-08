@@ -121,6 +121,19 @@ public class Given_HostOverlayDamage
 		Assert.IsTrue(Covers(damage, panel));
 	}
 
+	[TestMethod]
+	public void When_StockHostSignature_Then_ActionOverloadExists()
+	{
+		// Stock Uno hosts are compiled against this exact signature
+		var m = typeof(CompositionTarget).GetMethod(
+			"OnNativePlatformFrameRequested",
+			System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic,
+			null,
+			[typeof(Uno.UI.Composition.Drawing.ISwapChain), typeof(Matrix4x4?), typeof(Action<Uno.UI.Composition.Drawing.IDrawingSession>)],
+			null);
+		Assert.IsNotNull(m);
+	}
+
 	private static bool Covers(Rect[] regions, Rect area)
 		=> regions.Any(r => r.Left <= area.Left + 1e-6 && r.Top <= area.Top + 1e-6 && r.Right >= area.Right - 1e-6 && r.Bottom >= area.Bottom - 1e-6);
 }

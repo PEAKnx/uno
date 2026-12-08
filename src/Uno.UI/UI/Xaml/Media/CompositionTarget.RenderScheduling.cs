@@ -1,5 +1,6 @@
 ﻿#nullable enable
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using Windows.Foundation;
@@ -271,6 +272,23 @@ public partial class CompositionTarget
 			swapChain.Present();
 			RaiseFramePresented();
 		}
+	}
+
+	// Binary-compat entry for stock hosts built against the Action-based signature: the overlay is treated as
+	// changing every frame and covering the whole window.
+	internal IGeometry OnNativePlatformFrameRequested(ISwapChain swapChain, global::System.Numerics.Matrix4x4? rootTransform, global::System.Action<IDrawingSession>? overlay)
+		=> OnNativePlatformFrameRequested(swapChain, rootTransform, overlay is null ? null : new ActionHostOverlay(overlay));
+
+	private sealed class ActionHostOverlay(global::System.Action<IDrawingSession> draw) : IHostOverlay
+	{
+		private static readonly Rect[] _everywhere = [new Rect(0, 0, float.MaxValue, float.MaxValue)];
+		private static long _version;
+
+		public IReadOnlyList<Rect> Bounds => _everywhere;
+
+		public long Version => global::System.Threading.Interlocked.Increment(ref _version);
+
+		public void Draw(IDrawingSession session) => draw(session);
 	}
 
 	internal void OnRenderFrameOpportunity()
