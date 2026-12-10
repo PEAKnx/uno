@@ -76,17 +76,14 @@ internal abstract class FrameBufferRenderer
 		};
 
 		var rootTransform = BuildOrientationMatrix(degrees, transX, transY);
-		var gpuHook = false;
 		if (FrameBufferGpu.HasSurface)
 		{
 			// The GPU work does not draw: run it before the frame
 			FrameBufferGpu.RunPending();
 		}
-		else
-		{
-			// The surface comes from a frame's session: hand this one over
-			gpuHook = FrameBufferGpu.IsUsed;
-		}
+		// The surface comes from a frame's session and the target may change while this frame is acquired (which
+		// resets it): hand every frame over so the surface is never left unset behind a frame
+		var gpuHook = FrameBufferGpu.IsUsed;
 
 		var overlay = _overlay.Update(
 			(_cursorVisible ?? _receivedMouseEvent) ? FrameBufferPointerInputSource.Instance.MousePosition : null,

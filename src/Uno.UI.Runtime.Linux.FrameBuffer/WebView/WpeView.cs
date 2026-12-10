@@ -505,7 +505,9 @@ internal sealed unsafe class WpeView
 		{
 			drop = _pending;
 			_pending = image;
+			Volatile.Write(ref _pendingSince, Environment.TickCount64);
 		}
+		StartWatchdog();
 		if (drop != IntPtr.Zero)
 		{
 			// replaced before it was imported: give it back and complete it so WebKit goes on
@@ -522,11 +524,54 @@ internal sealed unsafe class WpeView
 	private static GRContext GpuContext(object surface)
 		=> (surface as SKCanvas)?.Context as GRContext ?? throw new InvalidOperationException("The frame has no GPU Skia canvas.");
 
+	// A frame whose import never ran (queue dropped, renderer detached) must not stall WebKit: it waits for
+	// frame_complete before it exports the next frame. A lost frame is fine, a frozen view is not.
+	private const long StalledFrameMs = 1000;
+	private long _pendingSince;
+	private Timer? _watchdog;
+
+	private void StartWatchdog()
+	{
+		if (_watchdog is not null)
+		{
+			return;
+		}
+		lock (_gate)
+		{
+			_watchdog ??= new Timer(_ => ReleaseStalledFrame(), null, 500, 500);
+		}
+	}
+
+	private void ReleaseStalledFrame()
+	{
+		IntPtr stalled;
+		lock (_gate)
+		{
+			if (_pending == IntPtr.Zero || Environment.TickCount64 - Volatile.Read(ref _pendingSince) < StalledFrameMs)
+			{
+				return;
+			}
+			stalled = _pending;
+			_pending = IntPtr.Zero;
+		}
+		WpeRuntime.Log("frame import stalled, frame released");
+		WpeRuntime.Invoke(() =>
+		{
+			if (_disposed)
+			{
+				return;
+			}
+			WpeNative.wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(_exportable, stalled);
+			WpeNative.wpe_view_backend_exportable_fdo_dispatch_frame_complete(_exportable);
+		});
+	}
+
 	private void ImportPending(GRContext gr)
 	{
+		var next = IntPtr.Zero;
+		var handedOver = false;
 		try
 		{
-			IntPtr next;
 			lock (_gate)
 			{
 				next = _pending;
@@ -573,6 +618,7 @@ internal sealed unsafe class WpeView
 					FrameBufferGpu.TryInvoke(_ => previous.Dispose());
 				}, null, 1000, Timeout.Infinite);
 			}
+			handedOver = true;
 			FrameReady?.Invoke();
 			WpeRuntime.Invoke(() =>
 			{
@@ -590,6 +636,19 @@ internal sealed unsafe class WpeView
 		catch (Exception e)
 		{
 			Failure = e.GetType().Name + ": " + e.Message;
+			if (next != IntPtr.Zero && !handedOver)
+			{
+				// The frame was taken but not imported: give it back so WebKit goes on
+				WpeRuntime.Invoke(() =>
+				{
+					if (_disposed)
+					{
+						return;
+					}
+					WpeNative.wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(_exportable, next);
+					WpeNative.wpe_view_backend_exportable_fdo_dispatch_frame_complete(_exportable);
+				});
+			}
 		}
 	}
 
@@ -807,6 +866,7 @@ internal sealed unsafe class WpeView
 			return;
 		}
 		_disposed = true;
+		_watchdog?.Dispose();
 		if (!_started || _failed || WpeRuntime.Failure is not null)
 		{
 			_self.Free();

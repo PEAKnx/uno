@@ -16,7 +16,7 @@ public static class FrameBufferGpu
 	private static readonly ConcurrentQueue<Action<object>> s_pending = new();
 	private static DRMRenderer? s_renderer;
 	// Native surface of the last presented frame (render thread); the backend keeps it until the size changes
-	private static object? s_surface;
+	private static volatile object? s_surface;
 	private static volatile bool s_used;
 
 	/// <summary>True while the DRM renderer renders (false with the software renderer).</summary>
@@ -74,11 +74,21 @@ public static class FrameBufferGpu
 	/// <summary>Render thread, host overlay of each presented frame: keeps the surface and runs pending work.</summary>
 	internal static void OnFrame(IDrawingSession session)
 	{
-		s_surface = session.NativeSurface;
+		var surface = session.NativeSurface;
+		s_surface = surface;
+		if (surface is null && !s_pending.IsEmpty)
+		{
+			// A frame's session without a native surface: the actions can never run
+			while (s_pending.TryDequeue(out _))
+			{
+			}
+			typeof(FrameBufferGpu).LogWarn()?.Warn("The drawing backend exposes no native surface; GPU actions dropped.");
+			return;
+		}
 		RunPending();
 	}
 
-	/// <summary>Render thread, GL context current.</summary>
+	/// <summary>Render thread or page-flip thread, GL context current.</summary>
 	internal static void RunPending()
 	{
 		if (s_pending.IsEmpty)
@@ -87,11 +97,9 @@ public static class FrameBufferGpu
 		}
 		if (s_surface is not { } surface)
 		{
-			// Backend without a native surface: the actions cannot run
-			while (s_pending.TryDequeue(out _))
-			{
-			}
-			typeof(FrameBufferGpu).LogWarn()?.Warn("The drawing backend exposes no native surface; GPU actions dropped.");
+			// The target changed and the next frame provides the surface: keep the actions (a dropped one could be
+			// a web view frame that is never completed) and ask for that frame
+			s_renderer?.InvalidateRender();
 			return;
 		}
 		while (s_pending.TryDequeue(out var action))
